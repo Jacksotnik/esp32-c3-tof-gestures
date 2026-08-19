@@ -1,0 +1,294 @@
+#include "gesture.h"
+#include "config.h"
+
+// Learned distance of the empty scene, per zone. Zones that never produced a valid reading during
+// learning stay at zero and are skipped — pointing at open space leaves plenty of those.
+static int16_t background[TOF_RESOLUTION];
+static int32_t backgroundSum[TOF_RESOLUTION];
+static uint16_t backgroundCounts[TOF_RESOLUTION];
+static uint8_t backgroundFramesSeen = 0;
+
+// The object currently in view, recomputed every frame.
+static ObjectView currentObject;
+
+// One pass of an object through the field of view: from the frame it appears on to the frame it
+// leaves. What happened in between is what gets classified.
+struct Track {
+    bool active;
+    uint32_t startedAtMs;
+    float startX;
+    float startY;
+    int16_t startDistanceMm;
+    float lastX;
+    float lastY;
+    int16_t lastDistanceMm;
+
+    // Furthest the object has been during this track. A push is measured against this rather than
+    // against the distance it happened to have when it entered the field: a hand that arrives
+    // already close has no room left to travel 120 mm, yet it is still clearly a push.
+    int16_t peakDistanceMm;
+};
+
+static Track track;
+
+// After a push fires, the hand is usually still in view. Without this the very next frame would
+// start a fresh track and fire again; instead nothing new begins until the field clears.
+static bool suppressUntilClear = false;
+
+static TrackSummary lastTrack{0, 0.0f, 0.0f, 0, 0, Gesture::NONE};
+
+const char *gestureName(Gesture gesture) {
+    switch (gesture) {
+        case Gesture::SWIPE_LEFT:  return "swipe left";
+        case Gesture::SWIPE_RIGHT: return "swipe right";
+        case Gesture::SWIPE_UP:    return "swipe up";
+        case Gesture::SWIPE_DOWN:  return "swipe down";
+        case Gesture::PUSH:        return "push";
+        case Gesture::NONE:        return "none";
+        default:                   return "unknown";
+    }
+}
+
+void gestureReset() {
+    memset(background, 0, sizeof(background));
+    memset(backgroundSum, 0, sizeof(backgroundSum));
+    memset(backgroundCounts, 0, sizeof(backgroundCounts));
+
+    backgroundFramesSeen = 0;
+
+    currentObject = ObjectView{false, 0.0f, 0.0f, 0, 0};
+    track = Track{false, 0, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0, 0};
+    suppressUntilClear = false;
+}
+
+// target_status 5 and 9 are the two states ST documents as a trustworthy range.
+static bool isZoneValid(const VL53L5CX_ResultsData &data, uint8_t zone) {
+    uint8_t status = data.target_status[zone];
+
+    return status == 5 || status == 9;
+}
+
+bool gestureLearnBackground(const VL53L5CX_ResultsData &data) {
+    for (uint8_t zone = 0; zone < TOF_RESOLUTION; zone++) {
+        if (!isZoneValid(data, zone)) {
+            continue;
+        }
+
+        backgroundSum[zone] += data.distance_mm[zone];
+        backgroundCounts[zone]++;
+    }
+
+    backgroundFramesSeen++;
+
+    if (backgroundFramesSeen < BACKGROUND_FRAMES) {
+        return false;
+    }
+
+    for (uint8_t zone = 0; zone < TOF_RESOLUTION; zone++) {
+        if (backgroundCounts[zone] == 0) {
+            background[zone] = 0;   // never seen reliably; stays excluded from detection
+            continue;
+        }
+
+        background[zone] = int16_t(backgroundSum[zone] / backgroundCounts[zone]);
+    }
+
+    return true;
+}
+
+// Grid coordinates depend on how the module is physically turned, so the raw row/column pair goes
+// through the orientation flags from config.h before anything reads meaning into it.
+static void mapZoneToXY(uint8_t zone, float &x, float &y) {
+    float column = float(zone % TOF_GRID_SIZE);
+    float row = float(zone / TOF_GRID_SIZE);
+
+    if (GRID_SWAP_XY) {
+        float swap = column;
+        column = row;
+        row = swap;
+    }
+
+    if (GRID_INVERT_X) {
+        column = float(TOF_GRID_SIZE - 1) - column;
+    }
+
+    if (GRID_INVERT_Y) {
+        row = float(TOF_GRID_SIZE - 1) - row;
+    }
+
+    x = column;
+    y = row;
+}
+
+static bool isZoneOccupied(const VL53L5CX_ResultsData &data, uint8_t zone) {
+    if (!isZoneValid(data, zone) || background[zone] == 0) {
+        return false;
+    }
+
+    int16_t distance = data.distance_mm[zone];
+
+    if (distance <= 0 || distance > OBJECT_MAX_MM) {
+        return false;
+    }
+
+    return distance < background[zone] - OBJECT_MARGIN_MM;
+}
+
+static ObjectView measureObject(const VL53L5CX_ResultsData &data) {
+    ObjectView view{false, 0.0f, 0.0f, 0, 0};
+
+    float sumX = 0.0f;
+    float sumY = 0.0f;
+    int32_t sumDistance = 0;
+
+    for (uint8_t zone = 0; zone < TOF_RESOLUTION; zone++) {
+        if (!isZoneOccupied(data, zone)) {
+            continue;
+        }
+
+        float x = 0.0f;
+        float y = 0.0f;
+        mapZoneToXY(zone, x, y);
+
+        sumX += x;
+        sumY += y;
+        sumDistance += data.distance_mm[zone];
+
+        view.zoneCount++;
+    }
+
+    if (view.zoneCount < MIN_OCCUPIED_ZONES) {
+        return ObjectView{false, 0.0f, 0.0f, 0, view.zoneCount};
+    }
+
+    view.present = true;
+    view.centerX = sumX / float(view.zoneCount);
+    view.centerY = sumY / float(view.zoneCount);
+    view.distanceMm = int16_t(sumDistance / view.zoneCount);
+
+    return view;
+}
+
+// With nothing in view the background drifts toward what is being seen now, so a scene that changes
+// slowly (the sensor gets nudged, a chair is moved) does not blind the detector permanently.
+static void adaptBackground(const VL53L5CX_ResultsData &data) {
+    for (uint8_t zone = 0; zone < TOF_RESOLUTION; zone++) {
+        if (!isZoneValid(data, zone) || background[zone] == 0) {
+            continue;
+        }
+
+        float drift = float(data.distance_mm[zone] - background[zone]) * BACKGROUND_ADAPT_RATE;
+
+        background[zone] += int16_t(drift);
+    }
+}
+
+static Gesture classifyTrack(uint32_t endedAtMs) {
+    uint32_t duration = endedAtMs - track.startedAtMs;
+
+    float travelX = track.lastX - track.startX;
+    float travelY = track.lastY - track.startY;
+    int16_t approachMm = track.startDistanceMm - track.lastDistanceMm;
+
+    lastTrack.sequence++;
+    lastTrack.travelX = travelX;
+    lastTrack.travelY = travelY;
+    lastTrack.approachMm = approachMm;
+    lastTrack.durationMs = duration;
+    lastTrack.result = Gesture::NONE;
+
+    if (duration < GESTURE_MIN_DURATION_MS || duration > SWIPE_MAX_DURATION_MS) {
+        return Gesture::NONE;
+    }
+
+    // Sideways motion wins over vertical when both happened; a push only counts when the hand
+    // stayed roughly in place and simply came closer.
+    if (fabsf(travelX) >= SWIPE_MIN_TRAVEL_ZONES && fabsf(travelX) >= fabsf(travelY)) {
+        lastTrack.result = travelX > 0.0f ? Gesture::SWIPE_RIGHT : Gesture::SWIPE_LEFT;
+    } else if (fabsf(travelY) >= SWIPE_MIN_TRAVEL_ZONES) {
+        lastTrack.result = travelY > 0.0f ? Gesture::SWIPE_DOWN : Gesture::SWIPE_UP;
+    } else if (approachMm >= PUSH_MIN_APPROACH_MM) {
+        lastTrack.result = Gesture::PUSH;
+    }
+
+    return lastTrack.result;
+}
+
+Gesture gestureUpdate(const VL53L5CX_ResultsData &data) {
+    currentObject = measureObject(data);
+
+    uint32_t now = millis();
+
+    if (currentObject.present) {
+        if (suppressUntilClear) {
+            return Gesture::NONE;
+        }
+
+        if (!track.active) {
+            track.active = true;
+            track.startedAtMs = now;
+            track.startX = currentObject.centerX;
+            track.startY = currentObject.centerY;
+            track.startDistanceMm = currentObject.distanceMm;
+            track.peakDistanceMm = currentObject.distanceMm;
+        }
+
+        if (currentObject.distanceMm > track.peakDistanceMm) {
+            track.peakDistanceMm = currentObject.distanceMm;
+        }
+
+        track.lastX = currentObject.centerX;
+        track.lastY = currentObject.centerY;
+        track.lastDistanceMm = currentObject.distanceMm;
+
+        // A push is judged while it happens rather than on the way out: the hand typically stays in
+        // view and then withdraws, and by the time it leaves the approach has been undone again.
+        // Swipes are still decided when the track ends, where the full travel is known.
+        int16_t approachMm = track.peakDistanceMm - currentObject.distanceMm;
+        float travelX = fabsf(currentObject.centerX - track.startX);
+        float travelY = fabsf(currentObject.centerY - track.startY);
+
+        bool stayedInPlace = travelX < SWIPE_MIN_TRAVEL_ZONES && travelY < SWIPE_MIN_TRAVEL_ZONES;
+
+        // The distance jump on the frame a hand first appears is not a push — it is the object
+        // simply coming into view. A push has to have been tracked for a moment first.
+        bool trackedLongEnough = now - track.startedAtMs >= GESTURE_MIN_DURATION_MS;
+
+        if (approachMm >= PUSH_MIN_APPROACH_MM && stayedInPlace && trackedLongEnough) {
+            track.active = false;
+            suppressUntilClear = true;
+
+            lastTrack.sequence++;
+            lastTrack.travelX = currentObject.centerX - track.startX;
+            lastTrack.travelY = currentObject.centerY - track.startY;
+            lastTrack.approachMm = approachMm;
+            lastTrack.durationMs = now - track.startedAtMs;
+            lastTrack.result = Gesture::PUSH;
+
+            return Gesture::PUSH;
+        }
+
+        return Gesture::NONE;
+    }
+
+    adaptBackground(data);
+
+    suppressUntilClear = false;
+
+    if (!track.active) {
+        return Gesture::NONE;
+    }
+
+    // The object just left: this is the frame the gesture is decided on.
+    track.active = false;
+
+    return classifyTrack(now);
+}
+
+ObjectView gestureCurrentObject() {
+    return currentObject;
+}
+
+TrackSummary gestureLastTrack() {
+    return lastTrack;
+}

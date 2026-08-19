@@ -1,0 +1,143 @@
+# tof_gestures — hand gestures over a VL53L5CX, answered on a WS2812 strip
+
+Swipe left, right, up or down across the sensor, or push a hand toward it. The strip answers:
+swipes run a light along it in the direction of travel, up and down flash green and orange, a push
+flashes white. Between gestures a single dim pixel shows that something is in view, brightening as
+it comes closer.
+
+## Home Assistant
+
+The same detection doubles as a presence sensor. The node publishes over MQTT with HA discovery and
+appears as one device, `ESP32-C3 ToF Gestures`, with three entities:
+
+| Entity | Type | Notes |
+|---|---|---|
+| Presence | `binary_sensor`, `occupancy` | Holds for `PRESENCE_HOLD_MS` after the last sighting so it does not flap. |
+| Distance | `sensor`, `distance` (mm) | Distance to whatever is in view; `unknown` when the field is empty, never a stale value. |
+| Last gesture | `sensor` | The gesture name, with a `count` attribute so a repeat of the same gesture is still a change. |
+
+Gestures also go to `<node_id>/gesture` unretained — that is the topic to trigger an HA automation
+on. Unretained on purpose: a retained gesture would re-fire on every HA restart.
+
+Availability uses an MQTT LWT, so if the node drops off, HA marks it unavailable instead of leaving
+presence stuck at `ON`.
+
+The network is brought up *after* the sensor and background calibration, and nothing waits on it:
+with no Wi-Fi the gestures and the strip work exactly the same, the node just publishes nothing.
+
+### Credentials
+
+`secrets.h` is git-ignored. Copy `secrets.example.h` over it and fill in the Wi-Fi and MQTT details —
+or copy the one from `../meteo_ha/`, which targets the same broker.
+
+## Hardware
+
+- **Sensor:** VL53L5CX breakout, 8x8 zones, 63° FoV, up to 4 m, 15 Hz at 8x8. I2C address `0x29`.
+- **Strip:** 4x WS2812B, 3-wire, fed from the board's `5V` pin.
+- **Board:** ESP32-C3 SuperMini.
+
+| Signal | GPIO | Notes |
+|---|---|---|
+| SDA | 5 | |
+| SCL | 6 | |
+| LPn | 7 | must be driven HIGH — the sensor's I2C is gated by it |
+| INT | 10 | active-low, one brief pulse per frame |
+| Strip DIN | 3 | 330 Ω in series at the strip end is good practice |
+| Sensor VIN | 3V3 | on-board LDO, but 3.3 V keeps I2C levels matched |
+| Strip +5V | 5V | USB VBUS through the board's Schottky, so really ~4.6 V |
+
+The board exposes a single `GND` pad — sensor and strip grounds share it. USB gives 500 mA total:
+~100 mA for the C3 (more with Wi-Fi), up to ~200 mA in the sensor's VCSEL peaks, so the sketch caps
+strip brightness at 64/255.
+
+### Three things that will bite you
+
+Learned the hard way while bringing this hardware up:
+
+1. **`Serial.setTxTimeoutMs(0)` is mandatory.** Native USB CDC blocks for up to 100 ms *per write*
+   while a host holds the port open but drains it slowly. A sketch that prints steadily then spends
+   more time blocked than running, and the symptom is not missing output — it is the LED strip
+   freezing on its last frame. If a fault disappears exactly when you attach to the serial port,
+   the serial port is the fault.
+2. **INT is a pulse, not a level.** Polling the pin from the loop misses it almost every time and
+   drops the frame rate below 1 fps. It has to be an interrupt.
+3. **The sensor does not reset when the MCU does.** Its supply is never interrupted, so after a
+   reflash it is still ranging from the previous session and refuses a fresh firmware load.
+   `startSensor()` retries, cycling LPn and re-opening the bus in between.
+
+## Building
+
+This sketch needs a bigger app partition than the default: Wi-Fi, MQTT and the sensor's own 84 KB
+firmware blob together fill 93% of the stock 1.2 MB partition. `huge_app` gives 3 MB and brings that
+down to 38%. OTA is not used, so nothing is lost.
+
+```bash
+FQBN="esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=huge_app"
+arduino-cli compile --fqbn "$FQBN" tof_gestures
+arduino-cli upload  -p "$(ls /dev/cu.usbmodem* | head -1)" --fqbn "$FQBN" tof_gestures
+```
+
+## How recognition works
+
+The sensor sees a static scene plus whatever moves in front of it, so detection is relative to that
+scene rather than to any absolute distance.
+
+1. **Learn the background.** The first 30 frames are averaged per zone with the field of view kept
+   clear. Zones that never return a valid reading stay excluded — pointing at open space leaves
+   plenty of those.
+2. **Find the object.** A zone counts as occupied when it reads `OBJECT_MARGIN_MM` closer than its
+   own background and is within `OBJECT_MAX_MM`. Fewer than `MIN_OCCUPIED_ZONES` occupied means an
+   empty frame; single zones flicker on noise.
+3. **Track it.** From the frame an object appears to the frame it leaves is one *track*. Its centre
+   of mass and mean distance are updated every frame.
+4. **Classify.** Sideways travel beats vertical travel when both happened. Swipes are judged when
+   the track ends, where the whole travel is known. A push is judged *while it happens*, for two
+   reasons found by measurement: a pushing hand stays in view and then withdraws, so by the time
+   the track ends the approach has been undone (misses showed up in the log as long tracks with
+   −270 to −480 mm of "approach"), and it is measured against the **furthest point of the track**
+   rather than the entry distance — a hand that arrives already close has no room to travel the
+   full threshold, yet is still plainly pushing.
+5. **Drift with the scene.** With nothing in view the background creeps toward the current reading,
+   so a sensor that gets nudged does not go permanently blind.
+
+Measured on this build: a deliberate swipe travels 3–6 zones out of 8 against a threshold of 2, and
+a push closes 130–190 mm against a threshold of 100. The two do not collide — incidental approach
+during a swipe stays around 55 mm, and sideways drift during a push stays under 1.5 zones. Typical
+gesture duration is 130–330 ms. Over a mixed run of 25 tracks every gesture was classified
+correctly, with the unrecognised tracks being hands leaving the field.
+
+## Orientation
+
+Which grid axis is "left to right" depends on how the module is mounted, so `config.h` carries
+`GRID_SWAP_XY`, `GRID_INVERT_X` and `GRID_INVERT_Y`. For the current mounting all three are false.
+
+To recalibrate after remounting: swipe left to right and watch the `object:` lines in the log. If
+`x` falls instead of rising, set `GRID_INVERT_X`. If a sideways swipe moves `y` instead of `x`, set
+`GRID_SWAP_XY`. Watch out for one thing: if the sensor points at the ceiling, a hand moving "up and
+down" in your frame of reference is moving *toward and away from* the sensor — that is a push, not
+a vertical swipe, and no orientation flag will change it.
+
+## Tuning
+
+Everything adjustable is in `config.h`. The ones that matter in practice:
+
+| Constant | Effect |
+|---|---|
+| `OBJECT_MARGIN_MM` | How far below the background a zone must read to count. Lower catches more, at the price of noise. |
+| `MIN_OCCUPIED_ZONES` | Raise it if stray reflections start tracks of their own. |
+| `SWIPE_MIN_TRAVEL_ZONES` | How committed a swipe must be. |
+| `SWIPE_MAX_DURATION_MS` | Slower than this is holding a hand there, not swiping. |
+| `PUSH_MIN_APPROACH_MM` | How much closer a hand must come to count as a push. |
+| `IDLE_SHOW_PRESENCE` | Set false for a strip that stays dark until a gesture fires. |
+
+## Reading the log
+
+Every completed track is reported, including the ones that produced nothing — which is the case
+worth seeing while tuning, since the numbers name the threshold that was missed:
+
+```
+track: dx +0.9  dy +5.7  closer +56 mm  263 ms  -> swipe down
+track: dx -0.5  dy -0.8  closer -364 mm  395 ms  -> none
+```
+
+Single-frame blips are filtered out of the log; they are never gestures and only bury the rest.

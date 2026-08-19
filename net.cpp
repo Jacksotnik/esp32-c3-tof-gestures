@@ -1,0 +1,61 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiMulti.h>
+
+#include "net.h"
+
+static WiFiMulti s_wifiMulti;
+static bool s_wasConnected = false;
+static unsigned long s_lastRunMs = 0;
+static String s_ip = "0.0.0.0";
+
+static const unsigned long RECONNECT_EVERY_MS = 5000;
+
+void netAddAP(const char* ssid, const char* pass) {
+    s_wifiMulti.addAP(ssid, pass);
+    Serial.printf("wifi: known AP \"%s\"\n", ssid);
+}
+
+void netBegin() {
+    WiFi.persistent(false);     // don't wear the flash re-storing credentials each boot
+    WiFi.mode(WIFI_STA);
+    // Modem sleep: the radio parks between beacons and wakes to listen, cutting the station's
+    // idle draw several-fold while staying associated. It costs a little latency on inbound
+    // packets, which a node that publishes once every few minutes never notices — and the heat
+    // it saves is heat the temperature sensor was reading back as a false offset.
+    WiFi.setSleep(true);
+
+    Serial.println("wifi: connecting (WiFiMulti picks the strongest known AP)...");
+    s_wifiMulti.run();          // first attempt: scan + join (may take a couple of seconds)
+    s_lastRunMs = millis();
+}
+
+void netLoop() {
+    bool connected = WiFi.status() == WL_CONNECTED;
+
+    // Log the up/down edges once, and cache the IP + SSID while the link is up.
+    if (connected && !s_wasConnected) {
+        s_ip = WiFi.localIP().toString();
+        Serial.printf("wifi: connected to \"%s\", ip=%s rssi=%d dBm\n",
+                      WiFi.SSID().c_str(), s_ip.c_str(), WiFi.RSSI());
+    } else if (!connected && s_wasConnected) {
+        s_ip = "0.0.0.0";
+        Serial.println("wifi: link lost");
+    }
+    s_wasConnected = connected;
+
+    // While down, re-run WiFiMulti on a throttle: it re-scans and rejoins the strongest known
+    // AP. run() scans when disconnected (can block briefly), so we don't call it every iteration.
+    if (!connected && millis() - s_lastRunMs >= RECONNECT_EVERY_MS) {
+        s_lastRunMs = millis();
+        s_wifiMulti.run();
+    }
+}
+
+bool netConnected() {
+    return WiFi.status() == WL_CONNECTED;
+}
+
+const char* netIp() {
+    return s_ip.c_str();
+}
