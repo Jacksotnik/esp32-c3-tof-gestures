@@ -31,6 +31,10 @@ static volatile bool frameReady = false;
 
 static bool backgroundReady = false;
 
+#if DEBUG_TRACKS
+static uint32_t lastTrackSequenceSeen = 0;
+#endif
+
 // --- Presence tracking ---
 // Occupancy is deliberately slower than gesture detection: it holds for a while after the last
 // sighting so HA sees a steady state rather than every flicker of the field of view.
@@ -242,6 +246,21 @@ void loop() {
 
             effectsSetIdle(object);
             updatePresence(gesturePresenceObject());
+
+#if DEBUG_TRACKS
+            TrackSummary summary = gestureLastTrack();
+
+            if (summary.sequence != lastTrackSequenceSeen && summary.durationMs >= GESTURE_MIN_DURATION_MS) {
+                lastTrackSequenceSeen = summary.sequence;
+
+                Serial.printf("track: dx %+.1f dy %+.1f closer %+d mm end %d mm %u zones %lu ms -> %s\n",
+                              summary.travelX, summary.travelY, summary.approachMm,
+                              summary.endDistanceMm, summary.zoneCount, summary.durationMs,
+                              gestureName(summary.result));
+            } else if (summary.sequence != lastTrackSequenceSeen) {
+                lastTrackSequenceSeen = summary.sequence;
+            }
+#endif
 
             if (gesture != Gesture::NONE) {
                 Serial.printf("gesture: %s\n", gestureName(gesture));

@@ -141,17 +141,34 @@ Everything adjustable is in `config.h`. The ones that matter in practice:
 | `MIN_OCCUPIED_ZONES` | Raise it if stray reflections start tracks of their own. |
 | `SWIPE_MIN_TRAVEL_ZONES` | How committed a swipe must be. |
 | `SWIPE_MAX_DURATION_MS` | Slower than this is holding a hand there, not swiping. |
-| `PUSH_MIN_APPROACH_MM` | How much closer a hand must come to count as a push. |
+| `PUSH_MIN_APPROACH_MM` | Floor for how much closer a hand must come to count as a push. |
+| `PUSH_MIN_APPROACH_RATIO` | The same requirement as a fraction of the starting distance — what keeps push from being trivially easy at range. |
+| `PUSH_MAX_END_MM` | A push must finish within this distance. Raise it if you push from further out. |
 | `IDLE_SHOW_PRESENCE` | Set false for a strip that stays dark until a gesture fires. |
+
+## Why push has different rules from the swipes
+
+Swipes are measured in **zones**, which are angular: a zone spans about 28 cm at two metres, so a
+swipe out there needs half a metre of hand travel. Push started out measured in **millimetres**, and
+that is not scale-free — the same 100 mm of approach costs no more effort across the room than it
+does at arm's length. The result was a push that grew easier with distance exactly as swipes grew
+harder, and any brisk movement of a whole body set it off.
+
+Two rules fix it: the approach must be a real fraction of where the movement began
+(`PUSH_MIN_APPROACH_RATIO`), and the push must end within reach (`PUSH_MAX_END_MM`). Measured after
+the change — deliberate pushes closed 108–430 mm and ended 145–168 mm out, while movement further
+away ended 829–854 mm out and was correctly rejected.
 
 ## Reading the log
 
-Every completed track is reported, including the ones that produced nothing — which is the case
-worth seeing while tuning, since the numbers name the threshold that was missed:
+Set `DEBUG_TRACKS` to 1 in `config.h` and every completed track is reported — including the ones
+that produced nothing, which is exactly the case worth seeing while tuning, since the numbers name
+the threshold that was missed:
 
 ```
-track: dx +0.9  dy +5.7  closer +56 mm  263 ms  -> swipe down
-track: dx -0.5  dy -0.8  closer -364 mm  395 ms  -> none
+track: dx -0.2 dy +0.0 closer +430 mm end 168 mm 3 zones 393 ms -> push
+track: dx +0.0 dy -0.3 closer  -25 mm end 854 mm 1 zones 132 ms -> none
 ```
 
-Single-frame blips are filtered out of the log; they are never gestures and only bury the rest.
+Single-frame blips are filtered out; they are never gestures and only bury the rest. Leave the flag
+at 0 in normal use — turn it on after remounting the sensor, when thresholds need revisiting.

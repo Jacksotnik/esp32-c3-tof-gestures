@@ -9,6 +9,10 @@
 
 #define FIRMWARE_VERSION "1.0.0"
 
+// Set to 1 to log every completed track with the numbers behind the verdict. Off in normal use —
+// this is what you turn on when thresholds need retuning after a remount.
+#define DEBUG_TRACKS 0
+
 static const uint8_t PIN_SDA = 5;
 static const uint8_t PIN_SCL = 6;
 static const uint8_t PIN_TOF_LPN = 7;
@@ -66,11 +70,20 @@ static const uint32_t SWIPE_MAX_DURATION_MS = 1200;
 // A track shorter than this is noise rather than an intended gesture.
 static const uint32_t GESTURE_MIN_DURATION_MS = 80;
 
-// A push is a drop in distance this large, measured from the furthest point of the track, with
-// little sideways travel. Deliberate pushes measured 120–180 mm from the entry distance, so they
-// were only just clearing the old 120 mm bar; 100 mm from the peak leaves proper headroom while
-// staying well above the ~55 mm of incidental approach seen during swipes.
+// A push is a drop in distance, measured from the furthest point of the track, with little sideways
+// travel. Deliberate pushes close 130–190 mm, against ~55 mm of incidental approach during a swipe.
 static const int16_t PUSH_MIN_APPROACH_MM = 100;
+
+// ...but a fixed millimetre threshold is not scale-free, and that made push far too eager at range:
+// swipes are measured in zones, which are angular (a zone spans ~28 cm at two metres, so a swipe
+// there needs half a metre of travel), while 100 mm of approach costs the same effort anywhere —
+// a body shifting across the room clears it without trying. So the approach must also be a real
+// fraction of where the movement started from.
+static const float PUSH_MIN_APPROACH_RATIO = 0.25f;
+
+// And a push has to end up within reach. It is a hand deliberately moved at the sensor, not
+// someone moving about further away.
+static const int16_t PUSH_MAX_END_MM = 500;
 
 // --- Idle display ---
 

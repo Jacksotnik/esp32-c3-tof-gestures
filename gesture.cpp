@@ -37,7 +37,7 @@ static Track track;
 // start a fresh track and fire again; instead nothing new begins until the field clears.
 static bool suppressUntilClear = false;
 
-static TrackSummary lastTrack{0, 0.0f, 0.0f, 0, 0, Gesture::NONE};
+static TrackSummary lastTrack{0, 0.0f, 0.0f, 0, 0, 0, 0, Gesture::NONE};
 
 const char *gestureName(Gesture gesture) {
     switch (gesture) {
@@ -197,6 +197,8 @@ static Gesture classifyTrack(uint32_t endedAtMs) {
     lastTrack.travelX = travelX;
     lastTrack.travelY = travelY;
     lastTrack.approachMm = approachMm;
+    lastTrack.endDistanceMm = track.lastDistanceMm;
+    lastTrack.zoneCount = currentObject.zoneCount;
     lastTrack.durationMs = duration;
     lastTrack.result = Gesture::NONE;
 
@@ -210,7 +212,9 @@ static Gesture classifyTrack(uint32_t endedAtMs) {
         lastTrack.result = travelX > 0.0f ? Gesture::SWIPE_RIGHT : Gesture::SWIPE_LEFT;
     } else if (fabsf(travelY) >= SWIPE_MIN_TRAVEL_ZONES) {
         lastTrack.result = travelY > 0.0f ? Gesture::SWIPE_DOWN : Gesture::SWIPE_UP;
-    } else if (approachMm >= PUSH_MIN_APPROACH_MM) {
+    } else if (approachMm >= PUSH_MIN_APPROACH_MM &&
+               approachMm >= int16_t(float(track.peakDistanceMm) * PUSH_MIN_APPROACH_RATIO) &&
+               track.lastDistanceMm <= PUSH_MAX_END_MM) {
         lastTrack.result = Gesture::PUSH;
     }
 
@@ -258,7 +262,14 @@ Gesture gestureUpdate(const VL53L5CX_ResultsData &data) {
         // simply coming into view. A push has to have been tracked for a moment first.
         bool trackedLongEnough = now - track.startedAtMs >= GESTURE_MIN_DURATION_MS;
 
-        if (approachMm >= PUSH_MIN_APPROACH_MM && stayedInPlace && trackedLongEnough) {
+        // Scale the bar with distance, so a push is as hard to trigger far away as it is up close,
+        // and require it to finish within reach.
+        int16_t ratioThreshold = int16_t(float(track.peakDistanceMm) * PUSH_MIN_APPROACH_RATIO);
+        int16_t requiredApproachMm = max(PUSH_MIN_APPROACH_MM, ratioThreshold);
+
+        bool endedWithinReach = currentObject.distanceMm <= PUSH_MAX_END_MM;
+
+        if (approachMm >= requiredApproachMm && stayedInPlace && trackedLongEnough && endedWithinReach) {
             track.active = false;
             suppressUntilClear = true;
 
@@ -266,6 +277,8 @@ Gesture gestureUpdate(const VL53L5CX_ResultsData &data) {
             lastTrack.travelX = currentObject.centerX - track.startX;
             lastTrack.travelY = currentObject.centerY - track.startY;
             lastTrack.approachMm = approachMm;
+            lastTrack.endDistanceMm = currentObject.distanceMm;
+            lastTrack.zoneCount = currentObject.zoneCount;
             lastTrack.durationMs = now - track.startedAtMs;
             lastTrack.result = Gesture::PUSH;
 

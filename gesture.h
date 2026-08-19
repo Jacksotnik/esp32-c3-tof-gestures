@@ -37,6 +37,8 @@ struct TrackSummary {
     float travelX;          // in zones, signed
     float travelY;
     int16_t approachMm;     // positive means it came closer
+    int16_t endDistanceMm;  // how close it was when the track ended
+    uint8_t zoneCount;      // how much of the grid it covered — a hand and a torso differ here
     uint32_t durationMs;
     Gesture result;
 };
