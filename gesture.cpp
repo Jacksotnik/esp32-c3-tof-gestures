@@ -8,8 +8,10 @@ static int32_t backgroundSum[TOF_RESOLUTION];
 static uint16_t backgroundCounts[TOF_RESOLUTION];
 static uint8_t backgroundFramesSeen = 0;
 
-// The object currently in view, recomputed every frame.
+// The object currently in view, recomputed every frame — once at gesture range and once at the
+// wider presence range.
 static ObjectView currentObject;
+static ObjectView presenceObject;
 
 // One pass of an object through the field of view: from the frame it appears on to the frame it
 // leaves. What happened in between is what gets classified.
@@ -57,6 +59,7 @@ void gestureReset() {
     backgroundFramesSeen = 0;
 
     currentObject = ObjectView{false, 0.0f, 0.0f, 0, 0};
+    presenceObject = ObjectView{false, 0.0f, 0.0f, 0, 0};
     track = Track{false, 0, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0, 0};
     suppressUntilClear = false;
 }
@@ -120,21 +123,21 @@ static void mapZoneToXY(uint8_t zone, float &x, float &y) {
     y = row;
 }
 
-static bool isZoneOccupied(const VL53L5CX_ResultsData &data, uint8_t zone) {
+static bool isZoneOccupied(const VL53L5CX_ResultsData &data, uint8_t zone, int16_t maxDistanceMm) {
     if (!isZoneValid(data, zone) || background[zone] == 0) {
         return false;
     }
 
     int16_t distance = data.distance_mm[zone];
 
-    if (distance <= 0 || distance > OBJECT_MAX_MM) {
+    if (distance <= 0 || distance > maxDistanceMm) {
         return false;
     }
 
     return distance < background[zone] - OBJECT_MARGIN_MM;
 }
 
-static ObjectView measureObject(const VL53L5CX_ResultsData &data) {
+static ObjectView measureObject(const VL53L5CX_ResultsData &data, int16_t maxDistanceMm) {
     ObjectView view{false, 0.0f, 0.0f, 0, 0};
 
     float sumX = 0.0f;
@@ -142,7 +145,7 @@ static ObjectView measureObject(const VL53L5CX_ResultsData &data) {
     int32_t sumDistance = 0;
 
     for (uint8_t zone = 0; zone < TOF_RESOLUTION; zone++) {
-        if (!isZoneOccupied(data, zone)) {
+        if (!isZoneOccupied(data, zone, maxDistanceMm)) {
             continue;
         }
 
@@ -215,7 +218,8 @@ static Gesture classifyTrack(uint32_t endedAtMs) {
 }
 
 Gesture gestureUpdate(const VL53L5CX_ResultsData &data) {
-    currentObject = measureObject(data);
+    currentObject = measureObject(data, OBJECT_MAX_MM);
+    presenceObject = measureObject(data, PRESENCE_MAX_MM);
 
     uint32_t now = millis();
 
@@ -271,7 +275,11 @@ Gesture gestureUpdate(const VL53L5CX_ResultsData &data) {
         return Gesture::NONE;
     }
 
-    adaptBackground(data);
+    // Adapt against the presence view, not the gesture one: a person standing beyond arm's reach
+    // is still there, and letting the background learn them away would erase them from occupancy.
+    if (!presenceObject.present) {
+        adaptBackground(data);
+    }
 
     suppressUntilClear = false;
 
@@ -287,6 +295,10 @@ Gesture gestureUpdate(const VL53L5CX_ResultsData &data) {
 
 ObjectView gestureCurrentObject() {
     return currentObject;
+}
+
+ObjectView gesturePresenceObject() {
+    return presenceObject;
 }
 
 TrackSummary gestureLastTrack() {

@@ -34,7 +34,14 @@ static const uint8_t TOF_FREQUENCY_HZ = 15;
 static const int16_t OBJECT_MARGIN_MM = 250;
 
 // Nothing further away than this is treated as a gesture, even if it stands out from the background.
+// Gestures happen at arm's length; a person across the room must not steer the LEDs.
 static const int16_t OBJECT_MAX_MM = 900;
+
+// Presence reaches much further than gestures do — a person standing two metres away is still
+// occupancy, just not a gesture. The sensor is good for 4 m, but readings get sparse at the far end
+// in bright light, so this stops short of that. The background margin above still applies, so
+// raising this does not by itself make the detector jumpy.
+static const int16_t PRESENCE_MAX_MM = 3000;
 
 // Below this many occupied zones the frame is treated as empty — single zones flicker on noise.
 static const uint8_t MIN_OCCUPIED_ZONES = 3;

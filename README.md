@@ -12,7 +12,7 @@ appears as one device, `ESP32-C3 ToF Gestures`, with three entities:
 
 | Entity | Type | Notes |
 |---|---|---|
-| Presence | `binary_sensor`, `occupancy` | Holds for `PRESENCE_HOLD_MS` after the last sighting so it does not flap. |
+| Presence | `binary_sensor`, `occupancy` | Reaches to `PRESENCE_MAX_MM` (3 m). Holds for `PRESENCE_HOLD_MS` after the last sighting so it does not flap. |
 | Distance | `sensor`, `distance` (mm) | Distance to whatever is in view; `unknown` when the field is empty, never a stale value. |
 | Last gesture | `sensor` | The gesture name, with a `count` attribute so a repeat of the same gesture is still a change. |
 
@@ -21,6 +21,20 @@ on. Unretained on purpose: a retained gesture would re-fire on every HA restart.
 
 Availability uses an MQTT LWT, so if the node drops off, HA marks it unavailable instead of leaving
 presence stuck at `ON`.
+
+### Presence range is not gesture range
+
+The two use separate distance caps on purpose. Gestures stop at `OBJECT_MAX_MM` (900 mm) — they
+happen at arm's length, and someone crossing the room must not steer the LEDs. Presence runs to
+`PRESENCE_MAX_MM` (3 m), because a person standing two metres away is still occupancy.
+
+Both still require a zone to read `OBJECT_MARGIN_MM` (250 mm) closer than its own learned
+background, so widening the presence range does not by itself make the sensor jumpy. What it does
+change is background adaptation: the background is only allowed to drift while the *presence* view
+is empty. Adapting against the gesture view instead would quietly learn away anyone standing beyond
+arm's reach, and occupancy would go off with the person still in the room.
+
+The sensor is specified to 4 m, but readings thin out at the far end in bright light, hence 3 m.
 
 The network is brought up *after* the sensor and background calibration, and nothing waits on it:
 with no Wi-Fi the gestures and the strip work exactly the same, the node just publishes nothing.

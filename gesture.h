@@ -51,6 +51,11 @@ bool gestureLearnBackground(const VL53L5CX_ResultsData &data);
 // Returns a gesture on the frame where one completes, NONE otherwise.
 Gesture gestureUpdate(const VL53L5CX_ResultsData &data);
 
+// What the gesture tracker is working with: close range only.
 ObjectView gestureCurrentObject();
+
+// The same scene judged at presence range, which reaches much further. Occupancy comes from this
+// one, so that someone standing across the room still counts.
+ObjectView gesturePresenceObject();
 
 TrackSummary gestureLastTrack();

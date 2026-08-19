@@ -241,7 +241,7 @@ void loop() {
             ObjectView object = gestureCurrentObject();
 
             effectsSetIdle(object);
-            updatePresence(object);
+            updatePresence(gesturePresenceObject());
 
             if (gesture != Gesture::NONE) {
                 Serial.printf("gesture: %s\n", gestureName(gesture));
