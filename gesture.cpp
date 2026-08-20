@@ -2,7 +2,8 @@
 #include "config.h"
 
 // Learned distance of the empty scene, per zone. Zones that never produced a valid reading during
-// learning stay at zero and are skipped — pointing at open space leaves plenty of those.
+// learning stay at zero, which means "open space" rather than "ignore this zone" — see
+// isZoneOccupied().
 static int16_t background[TOF_RESOLUTION];
 static int32_t backgroundSum[TOF_RESOLUTION];
 static uint16_t backgroundCounts[TOF_RESOLUTION];
@@ -25,6 +26,14 @@ struct Track {
     float lastY;
     int16_t lastDistanceMm;
 
+    // The moment the object was last actually seen. A track survives a few empty frames, and those
+    // must not be counted as part of the gesture's duration.
+    uint32_t lastSeenAtMs;
+
+    // The most of the grid the object ever covered. A fingertip at the edge of the field and a hand
+    // filling half the grid are the same track; the peak is what says which it was.
+    uint8_t peakZoneCount;
+
     // Furthest the object has been during this track. A push is measured against this rather than
     // against the distance it happened to have when it entered the field: a hand that arrives
     // already close has no room left to travel 120 mm, yet it is still clearly a push.
@@ -32,6 +41,10 @@ struct Track {
 };
 
 static Track track;
+
+// Consecutive frames with nothing in the gesture view. The track only really ends once this reaches
+// TRACK_GAP_FRAMES; see the comment there.
+static uint8_t emptyFrames = 0;
 
 // After a push fires, the hand is usually still in view. Without this the very next frame would
 // start a fresh track and fire again; instead nothing new begins until the field clears.
@@ -58,9 +71,10 @@ void gestureReset() {
 
     backgroundFramesSeen = 0;
 
-    currentObject = ObjectView{false, 0.0f, 0.0f, 0, 0};
-    presenceObject = ObjectView{false, 0.0f, 0.0f, 0, 0};
-    track = Track{false, 0, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0, 0};
+    currentObject = ObjectView{false, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0};
+    presenceObject = ObjectView{false, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0};
+    track = Track{false, 0, 0.0f, 0.0f, 0, 0.0f, 0.0f, 0, 0, 0, 0};
+    emptyFrames = 0;
     suppressUntilClear = false;
 }
 
@@ -124,24 +138,34 @@ static void mapZoneToXY(uint8_t zone, float &x, float &y) {
 }
 
 static bool isZoneOccupied(const VL53L5CX_ResultsData &data, uint8_t zone, int16_t maxDistanceMm) {
-    if (!isZoneValid(data, zone) || background[zone] == 0) {
+    if (!isZoneValid(data, zone)) {
         return false;
     }
 
     int16_t distance = data.distance_mm[zone];
 
-    if (distance <= 0 || distance > maxDistanceMm) {
+    if (distance < OBJECT_MIN_MM || distance > maxDistanceMm) {
         return false;
+    }
+
+    // A zone with no learned background never returned anything while the scene was empty. That is
+    // open space, or a corner the enclosure clips — either way there is no surface to stand out
+    // from, so a valid reading in range is an object outright. Excluding these instead left a whole
+    // blind column down one side of the grid once the sensor went into the box.
+    if (background[zone] == 0) {
+        return true;
     }
 
     return distance < background[zone] - OBJECT_MARGIN_MM;
 }
 
 static ObjectView measureObject(const VL53L5CX_ResultsData &data, int16_t maxDistanceMm) {
-    ObjectView view{false, 0.0f, 0.0f, 0, 0};
+    ObjectView view{false, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0};
 
     float sumX = 0.0f;
     float sumY = 0.0f;
+    float sumColumn = 0.0f;
+    float sumRow = 0.0f;
     int32_t sumDistance = 0;
 
     for (uint8_t zone = 0; zone < TOF_RESOLUTION; zone++) {
@@ -155,18 +179,22 @@ static ObjectView measureObject(const VL53L5CX_ResultsData &data, int16_t maxDis
 
         sumX += x;
         sumY += y;
+        sumColumn += float(zone % TOF_GRID_SIZE);
+        sumRow += float(zone / TOF_GRID_SIZE);
         sumDistance += data.distance_mm[zone];
 
         view.zoneCount++;
     }
 
     if (view.zoneCount < MIN_OCCUPIED_ZONES) {
-        return ObjectView{false, 0.0f, 0.0f, 0, view.zoneCount};
+        return ObjectView{false, 0.0f, 0.0f, 0.0f, 0.0f, 0, view.zoneCount};
     }
 
     view.present = true;
     view.centerX = sumX / float(view.zoneCount);
     view.centerY = sumY / float(view.zoneCount);
+    view.rawColumn = sumColumn / float(view.zoneCount);
+    view.rawRow = sumRow / float(view.zoneCount);
     view.distanceMm = int16_t(sumDistance / view.zoneCount);
 
     return view;
@@ -186,8 +214,10 @@ static void adaptBackground(const VL53L5CX_ResultsData &data) {
     }
 }
 
-static Gesture classifyTrack(uint32_t endedAtMs) {
-    uint32_t duration = endedAtMs - track.startedAtMs;
+static Gesture classifyTrack() {
+    // Measured to the last frame the object was actually seen, not to the frame the track was wound
+    // up on: the empty frames a track is allowed to survive are not part of the gesture.
+    uint32_t duration = track.lastSeenAtMs - track.startedAtMs;
 
     float travelX = track.lastX - track.startX;
     float travelY = track.lastY - track.startY;
@@ -198,7 +228,7 @@ static Gesture classifyTrack(uint32_t endedAtMs) {
     lastTrack.travelY = travelY;
     lastTrack.approachMm = approachMm;
     lastTrack.endDistanceMm = track.lastDistanceMm;
-    lastTrack.zoneCount = currentObject.zoneCount;
+    lastTrack.zoneCount = track.peakZoneCount;
     lastTrack.durationMs = duration;
     lastTrack.result = Gesture::NONE;
 
@@ -222,12 +252,14 @@ static Gesture classifyTrack(uint32_t endedAtMs) {
 }
 
 Gesture gestureUpdate(const VL53L5CX_ResultsData &data) {
-    currentObject = measureObject(data, OBJECT_MAX_MM);
+    currentObject = measureObject(data, GESTURE_MAX_MM);
     presenceObject = measureObject(data, PRESENCE_MAX_MM);
 
     uint32_t now = millis();
 
     if (currentObject.present) {
+        emptyFrames = 0;
+
         if (suppressUntilClear) {
             return Gesture::NONE;
         }
@@ -239,15 +271,40 @@ Gesture gestureUpdate(const VL53L5CX_ResultsData &data) {
             track.startY = currentObject.centerY;
             track.startDistanceMm = currentObject.distanceMm;
             track.peakDistanceMm = currentObject.distanceMm;
+            track.peakZoneCount = 0;
         }
 
         if (currentObject.distanceMm > track.peakDistanceMm) {
             track.peakDistanceMm = currentObject.distanceMm;
         }
 
+        if (currentObject.zoneCount > track.peakZoneCount) {
+            track.peakZoneCount = currentObject.zoneCount;
+        }
+
         track.lastX = currentObject.centerX;
         track.lastY = currentObject.centerY;
         track.lastDistanceMm = currentObject.distanceMm;
+        track.lastSeenAtMs = now;
+
+        // Something that has been in the field this long is not performing a gesture. Drop the
+        // track instead of letting it run: a track only gets classified when it ends, so one that
+        // never ends silently swallows every gesture made while it is open.
+        if (now - track.startedAtMs > TRACK_MAX_DURATION_MS) {
+            track.active = false;
+            suppressUntilClear = true;
+
+            lastTrack.sequence++;
+            lastTrack.travelX = currentObject.centerX - track.startX;
+            lastTrack.travelY = currentObject.centerY - track.startY;
+            lastTrack.approachMm = track.startDistanceMm - currentObject.distanceMm;
+            lastTrack.endDistanceMm = currentObject.distanceMm;
+            lastTrack.zoneCount = track.peakZoneCount;
+            lastTrack.durationMs = now - track.startedAtMs;
+            lastTrack.result = Gesture::NONE;
+
+            return Gesture::NONE;
+        }
 
         // A push is judged while it happens rather than on the way out: the hand typically stays in
         // view and then withdraws, and by the time it leaves the approach has been undone again.
@@ -278,7 +335,7 @@ Gesture gestureUpdate(const VL53L5CX_ResultsData &data) {
             lastTrack.travelY = currentObject.centerY - track.startY;
             lastTrack.approachMm = approachMm;
             lastTrack.endDistanceMm = currentObject.distanceMm;
-            lastTrack.zoneCount = currentObject.zoneCount;
+            lastTrack.zoneCount = track.peakZoneCount;
             lastTrack.durationMs = now - track.startedAtMs;
             lastTrack.result = Gesture::PUSH;
 
@@ -294,16 +351,26 @@ Gesture gestureUpdate(const VL53L5CX_ResultsData &data) {
         adaptBackground(data);
     }
 
+    if (emptyFrames < 255) {
+        emptyFrames++;
+    }
+
+    // One empty frame is not the end of a gesture — a hand crossing the field regularly drops below
+    // the zone threshold for a frame, especially at the edges. Hold the track open a little.
+    if (emptyFrames < TRACK_GAP_FRAMES) {
+        return Gesture::NONE;
+    }
+
     suppressUntilClear = false;
 
     if (!track.active) {
         return Gesture::NONE;
     }
 
-    // The object just left: this is the frame the gesture is decided on.
+    // The field has stayed clear: this is the frame the gesture is decided on.
     track.active = false;
 
-    return classifyTrack(now);
+    return classifyTrack();
 }
 
 ObjectView gestureCurrentObject() {
@@ -316,4 +383,8 @@ ObjectView gesturePresenceObject() {
 
 TrackSummary gestureLastTrack() {
     return lastTrack;
+}
+
+const int16_t *gestureBackgroundGrid() {
+    return background;
 }

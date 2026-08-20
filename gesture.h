@@ -26,6 +26,8 @@ struct ObjectView {
     bool present;
     float centerX;          // in zones, 0 .. 7, after the orientation flags are applied
     float centerY;
+    float rawColumn;        // the same position before the flags — what the calibration log reads
+    float rawRow;
     int16_t distanceMm;     // mean distance across the occupied zones
     uint8_t zoneCount;
 };
@@ -61,3 +63,7 @@ ObjectView gestureCurrentObject();
 ObjectView gesturePresenceObject();
 
 TrackSummary gestureLastTrack();
+
+// The learned background, TOF_RESOLUTION entries in raw zone order. A zero means the zone never
+// returned a valid reading while learning, and is treated as open space rather than as a surface.
+const int16_t *gestureBackgroundGrid();

@@ -13,9 +13,19 @@ static const uint32_t REFRESH_INTERVAL_MS = 20;
 static Gesture activeEffect = Gesture::NONE;
 static uint32_t effectStartedMs = 0;
 
-static ObjectView idleObject{false, 0.0f, 0.0f, 0, 0};
+static ObjectView idleObject{false, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0};
 
 static uint32_t lastRefreshMs = 0;
+
+// Everything below draws in enclosure coordinates — position 0 is the leftmost LED as the device is
+// looked at. The strip's data-in end is on the right, so that is not the strip's own pixel order.
+static uint16_t pixelAt(uint16_t positionFromLeft) {
+    if (LED_REVERSE) {
+        return uint16_t(LED_COUNT - 1) - positionFromLeft;
+    }
+
+    return positionFromLeft;
+}
 
 void effectsBegin() {
     strip.begin();
@@ -37,9 +47,11 @@ void effectsSelfTest() {
         delay(250);
     }
 
-    for (uint16_t i = 0; i < LED_COUNT; i++) {
+    // Deliberately in the strip's own wiring order rather than in enclosure coordinates: the sweep
+    // starts at the data-in end, so the boot animation also says which end pixel 0 is on.
+    for (uint16_t pixel = 0; pixel < LED_COUNT; pixel++) {
         strip.clear();
-        strip.setPixelColor(i, strip.Color(255, 160, 0));
+        strip.setPixelColor(pixel, strip.Color(255, 160, 0));
         strip.show();
         delay(150);
     }
@@ -61,20 +73,21 @@ void effectsSetIdle(const ObjectView &object) {
     idleObject = object;
 }
 
-// A single pixel running along the strip, brightest at its head and fading behind it.
-static void drawRunner(float progress, bool towardsHigherIndex, uint32_t color) {
+// A single pixel running along the strip, brightest at its head and fading behind it. The direction
+// is the one seen by whoever is facing the device, not the strip's wiring order.
+static void drawRunner(float progress, bool towardsRight, uint32_t color) {
     float head = progress * float(LED_COUNT - 1);
 
-    if (!towardsHigherIndex) {
+    if (!towardsRight) {
         head = float(LED_COUNT - 1) - head;
     }
 
-    for (uint16_t i = 0; i < LED_COUNT; i++) {
-        float distance = fabsf(float(i) - head);
+    for (uint16_t position = 0; position < LED_COUNT; position++) {
+        float distance = fabsf(float(position) - head);
         float level = 1.0f - distance;
 
         if (level <= 0.0f) {
-            strip.setPixelColor(i, 0);
+            strip.setPixelColor(pixelAt(position), 0);
             continue;
         }
 
@@ -82,7 +95,7 @@ static void drawRunner(float progress, bool towardsHigherIndex, uint32_t color) 
         uint8_t g = uint8_t(((color >> 8) & 0xff) * level);
         uint8_t b = uint8_t((color & 0xff) * level);
 
-        strip.setPixelColor(i, strip.Color(r, g, b));
+        strip.setPixelColor(pixelAt(position), strip.Color(r, g, b));
     }
 }
 
@@ -140,7 +153,7 @@ static void drawIdle() {
 
     uint8_t level = uint8_t(8.0f + closeness * float(IDLE_MAX_LEVEL - 8));
 
-    strip.setPixelColor(0, strip.Color(0, level / 3, level));
+    strip.setPixelColor(pixelAt(0), strip.Color(0, level / 3, level));
 }
 
 void effectsUpdate() {

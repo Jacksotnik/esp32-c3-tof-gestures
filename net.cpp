@@ -20,9 +20,10 @@ void netBegin() {
     WiFi.persistent(false);     // don't wear the flash re-storing credentials each boot
     WiFi.mode(WIFI_STA);
     // Modem sleep: the radio parks between beacons and wakes to listen, cutting the station's
-    // idle draw several-fold while staying associated. It costs a little latency on inbound
-    // packets, which a node that publishes once every few minutes never notices — and the heat
-    // it saves is heat the temperature sensor was reading back as a false offset.
+    // idle draw several-fold while staying associated, LWT and all. It costs a little latency on
+    // inbound packets, which this node never notices — everything it cares about it publishes
+    // outbound, and nothing in the gesture path waits on the network. What it buys is current, in
+    // a sealed box where the sensor's VCSEL and the strip are competing for the same USB budget.
     WiFi.setSleep(true);
 
     Serial.println("wifi: connecting (WiFiMulti picks the strongest known AP)...");

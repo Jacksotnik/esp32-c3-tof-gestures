@@ -101,6 +101,14 @@ static bool startSensor() {
         return false;
     }
 
+    // After resolution and frequency, because what fits depends on both. More light per zone is
+    // what gets presence out towards the sensor's rated range instead of thinning into invalid
+    // zones — see the note in config.h.
+    if (!tof.setIntegrationTime(TOF_INTEGRATION_TIME_MS)) {
+        Serial.println("sensor: setIntegrationTime failed");
+        return false;
+    }
+
     if (!tof.startRanging()) {
         Serial.println("sensor: startRanging failed");
         return false;
@@ -150,6 +158,61 @@ static void learnBackground() {
     Serial.println("background learned - gestures are live");
 }
 
+#if DEBUG_CALIBRATION
+// What the sensor decided the empty scene looks like. A wall or a desk shows as a plausible
+// distance; open space and anything the enclosure clips show as 0, meaning "no valid return".
+static void dumpBackground() {
+    const int16_t *background = gestureBackgroundGrid();
+
+    Serial.println("background grid, mm per zone in raw sensor order (0 = no valid return):");
+
+    for (uint8_t row = 0; row < TOF_GRID_SIZE; row++) {
+        char line[96];
+        int written = snprintf(line, sizeof(line), "bg row %u:", row);
+
+        for (uint8_t column = 0; column < TOF_GRID_SIZE; column++) {
+            uint8_t zone = row * TOF_GRID_SIZE + column;
+
+            written += snprintf(line + written, sizeof(line) - written, " %5d", background[zone]);
+        }
+
+        Serial.println(line);
+    }
+}
+
+// The sensor drops its frame rate silently when the integration time no longer fits the ranging
+// period, and a gesture only lasts a handful of frames — so the rate is worth seeing, not assuming.
+static void logFrameRate() {
+    static uint32_t windowStartedMs = 0;
+    static uint16_t framesInWindow = 0;
+
+    framesInWindow++;
+
+    uint32_t now = millis();
+
+    if (now - windowStartedMs < 5000) {
+        return;
+    }
+
+    Serial.printf("frames: %.1f fps\n", float(framesInWindow) * 1000.0f / float(now - windowStartedMs));
+
+    windowStartedMs = now;
+    framesInWindow = 0;
+}
+
+// One line per frame an object is in view. The raw column/row pair is the one to read while working
+// out the orientation flags: it is what the sensor reports, before config.h reinterprets it.
+static void logObject(const ObjectView &object) {
+    if (!object.present) {
+        return;
+    }
+
+    Serial.printf("object: col %.1f row %.1f -> x %.1f y %.1f  %d mm  %u zones\n",
+                  object.rawColumn, object.rawRow, object.centerX, object.centerY,
+                  object.distanceMm, object.zoneCount);
+}
+#endif
+
 void setup() {
     Serial.begin(115200);
 
@@ -161,7 +224,8 @@ void setup() {
     delay(2000);
 
     Serial.println();
-    Serial.println("=== VL53L5CX gesture control ===");
+    Serial.println("=== VL53L5CX gesture control " FIRMWARE_VERSION " ===");
+    Serial.printf("cpu: %u MHz\n", getCpuFrequencyMhz());
 
     effectsBegin();
     effectsSelfTest();
@@ -186,6 +250,10 @@ void setup() {
 
     gestureReset();
     learnBackground();
+
+#if DEBUG_CALIBRATION
+    dumpBackground();
+#endif
 
     // The network comes up last, on purpose: joining an AP blocks for a couple of seconds, and
     // gesture recognition should not wait on it — nor stop working if it never succeeds.
@@ -246,6 +314,11 @@ void loop() {
 
             effectsSetIdle(object);
             updatePresence(gesturePresenceObject());
+
+#if DEBUG_CALIBRATION
+            logFrameRate();
+            logObject(object);
+#endif
 
 #if DEBUG_TRACKS
             TrackSummary summary = gestureLastTrack();

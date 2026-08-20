@@ -7,11 +7,16 @@
 
 #include "secrets.h"   // Wi-Fi + MQTT credentials (git-ignored; copy from secrets.example.h)
 
-#define FIRMWARE_VERSION "1.0.0"
+#define FIRMWARE_VERSION "1.1.0"
 
 // Set to 1 to log every completed track with the numbers behind the verdict. Off in normal use —
 // this is what you turn on when thresholds need retuning after a remount.
 #define DEBUG_TRACKS 0
+
+// Set to 1 to dump the learned background grid at startup and print the object's position on every
+// frame it is in view, in raw grid coordinates as well as mapped ones. This is what tells you which
+// way the module is physically turned — see README, "Orientation". Noisy; off in normal use.
+#define DEBUG_CALIBRATION 0
 
 static const uint8_t PIN_SDA = 5;
 static const uint8_t PIN_SCL = 6;
@@ -25,11 +30,27 @@ static const uint8_t PIN_LED_CLOCK_UNUSED = 4;
 static const uint16_t LED_COUNT = 4;
 static const uint8_t LED_BRIGHTNESS = 64;
 
+// The strip's data-in end sits at the right-hand side of the enclosure, so pixel 0 is the rightmost
+// LED. The effects all address pixels left to right; this maps that onto the strip's own order.
+static const bool LED_REVERSE = true;
+
 static const uint32_t I2C_FREQ_HZ = 400000UL;
 
 static const uint8_t TOF_RESOLUTION = 64;
 static const uint8_t TOF_GRID_SIZE = 8;
 static const uint8_t TOF_FREQUENCY_HZ = 15;
+
+// How long each zone is allowed to collect light, in the sensor's default autonomous mode. Longer
+// means more photons back from far-away, dark or oblique surfaces — which is to say, it is the
+// knob that decides how much of the rated 4 m presence range is actually reachable rather than
+// coming back as an invalid zone. The default is 5 ms.
+//
+// The ceiling is the frame period: an 8x8 frame is scanned as four sub-frames, so the cost is
+// 4 x integration + ~4 ms overhead, and at 15 Hz there are only 66 ms to spend. 10 ms doubles the
+// light per zone and still leaves a third of the budget spare; going much past that starts eating
+// the frame rate, which the gesture tracker cannot afford — it only gets 3 to 8 frames per swipe
+// as it is.
+static const uint32_t TOF_INTEGRATION_TIME_MS = 10;
 
 // --- Detection ---
 
@@ -37,18 +58,35 @@ static const uint8_t TOF_FREQUENCY_HZ = 15;
 // wide enough to ignore ranging noise (tens of mm) yet far below the distance a hand actually cuts.
 static const int16_t OBJECT_MARGIN_MM = 250;
 
-// Nothing further away than this is treated as a gesture, even if it stands out from the background.
-// Gestures happen at arm's length; a person across the room must not steer the LEDs.
-static const int16_t OBJECT_MAX_MM = 900;
+// The gesture view is deliberately a shallow slab right in front of the device. It has to be: the
+// unit sits facing whoever uses it, so their torso is permanently in the field a metre or so out,
+// well inside the background margin. Zones beyond this are dropped before the centre of mass is
+// computed, which is what keeps a hand at 250 mm from being averaged away by 30 zones of chest at
+// 830 mm — measured, in the run that produced one 32-second track and not a single gesture.
+// Set to roughly the length of an outstretched arm, which is as far out as a gesture is made. The
+// margin to a seated torso is not huge: leaning right into the sensor can put a chest inside it.
+static const int16_t GESTURE_MAX_MM = 500;
 
-// Presence reaches much further than gestures do — a person standing two metres away is still
-// occupancy, just not a gesture. The sensor is good for 4 m, but readings get sparse at the far end
-// in bright light, so this stops short of that. The background margin above still applies, so
-// raising this does not by itself make the detector jumpy.
-static const int16_t PRESENCE_MAX_MM = 3000;
+// Anything reading closer than this is the enclosure itself, not a hand — the sensor sits behind a
+// cutout in the front panel and a clipped corner zone can return a few millimetres.
+static const int16_t OBJECT_MIN_MM = 40;
+
+// Presence reaches as far as the part does — a person standing three metres away is still
+// occupancy, just not a gesture. This is the sensor's full rated range; the background margin above
+// still applies, so raising it does not by itself make the detector jumpy.
+//
+// Worth knowing what actually limits presence in a given spot: it is not this number, it is
+// whatever the sensor is looking at. A zone only reports presence for something OBJECT_MARGIN_MM
+// nearer than its own background, so a wall 1.5 m away caps that zone at about 1.25 m no matter
+// what is set here. The number bites only where the sightline is long — and in the zones that
+// never saw anything at all while learning, which count as open space all the way out.
+static const int16_t PRESENCE_MAX_MM = 4000;
 
 // Below this many occupied zones the frame is treated as empty — single zones flicker on noise.
-static const uint8_t MIN_OCCUPIED_ZONES = 3;
+// Two is enough now that the gesture view is a 400 mm slab: nothing lives in there but a hand, so
+// the threshold no longer has to defend against a noisy background, and a lower bar keeps the hand
+// tracked for the extra frame or two at each edge of the field where only part of it is still in.
+static const uint8_t MIN_OCCUPIED_ZONES = 2;
 
 // --- Background learning ---
 
@@ -70,6 +108,18 @@ static const uint32_t SWIPE_MAX_DURATION_MS = 1200;
 // A track shorter than this is noise rather than an intended gesture.
 static const uint32_t GESTURE_MIN_DURATION_MS = 80;
 
+// How many consecutive empty frames end a track. One is too few: a hand crossing the field drops
+// below the zone threshold for the odd frame, mostly at the edges where only a finger is still in
+// view, and ending there chopped single swipes into two half-tracks — neither of which had
+// travelled far enough to count for anything. Measured at 15 Hz, so each frame is ~66 ms.
+static const uint8_t TRACK_GAP_FRAMES = 3;
+
+// Past this the track is not a gesture at all — it is a hand parked in the field, or someone
+// standing in it. It gets abandoned rather than left to swallow every gesture that follows, and
+// nothing new starts until the field clears. Set above SWIPE_MAX_DURATION_MS so a slow-but-real
+// gesture is still judged on its own merits first.
+static const uint32_t TRACK_MAX_DURATION_MS = 2000;
+
 // A push is a drop in distance, measured from the furthest point of the track, with little sideways
 // travel. Deliberate pushes close 130–190 mm, against ~55 mm of incidental approach during a swipe.
 static const int16_t PUSH_MIN_APPROACH_MM = 100;
@@ -82,8 +132,8 @@ static const int16_t PUSH_MIN_APPROACH_MM = 100;
 static const float PUSH_MIN_APPROACH_RATIO = 0.25f;
 
 // And a push has to end up within reach. It is a hand deliberately moved at the sensor, not
-// someone moving about further away.
-static const int16_t PUSH_MAX_END_MM = 500;
+// someone moving about further away. Measured pushes into this enclosure ended at 144-220 mm.
+static const int16_t PUSH_MAX_END_MM = 250;
 
 // --- Idle display ---
 
@@ -96,15 +146,21 @@ static const bool IDLE_SHOW_PRESENCE = true;
 static const uint8_t IDLE_MAX_LEVEL = 60;
 
 // Presence brightness ramp: an object at IDLE_NEAR_MM shows brightest, at IDLE_FAR_MM dimmest.
+// The far end matches the gesture range, so the hint means "a gesture would register here".
 static const int16_t IDLE_NEAR_MM = 80;
-static const int16_t IDLE_FAR_MM = 700;
+static const int16_t IDLE_FAR_MM = GESTURE_MAX_MM;
 
 // --- Orientation ---
 
 // Which way the grid is physically turned depends on how the module is mounted. Flip these after
 // watching the position log: swipe left to right and see which coordinate rises.
+//
+// Measured for the enclosure, with the sensor facing whoever is using it: a hand moving to the
+// right makes the raw column fall (-4.7 zones), so X is inverted. A hand moving up makes the raw
+// row fall too (7.0 -> 0.3), which is already what the unflipped mapping wants, so Y is not.
+// Neither axis is swapped: sideways swipes move the column and vertical ones move the row.
 static const bool GRID_SWAP_XY = false;
-static const bool GRID_INVERT_X = false;
+static const bool GRID_INVERT_X = true;
 static const bool GRID_INVERT_Y = false;
 
 // --- Presence reporting to Home Assistant ---
