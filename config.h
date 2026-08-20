@@ -7,7 +7,7 @@
 
 #include "secrets.h"   // Wi-Fi + MQTT credentials (git-ignored; copy from secrets.example.h)
 
-#define FIRMWARE_VERSION "1.1.0"
+#define FIRMWARE_VERSION "2.0.0"
 
 // Set to 1 to log every completed track with the numbers behind the verdict. Off in normal use —
 // this is what you turn on when thresholds need retuning after a remount.
@@ -38,7 +38,22 @@ static const uint32_t I2C_FREQ_HZ = 400000UL;
 
 static const uint8_t TOF_RESOLUTION = 64;
 static const uint8_t TOF_GRID_SIZE = 8;
-static const uint8_t TOF_FREQUENCY_HZ = 15;
+
+// The sensor is set up for the best data it can give, not for the fastest. In continuous mode the
+// laser stays on for the whole frame, so the frame period *is* the exposure: at 5 Hz each zone
+// collects light for 200 ms instead of the 66 ms that 15 Hz allows. That is what turns a marginal
+// return at two and a half metres into a range instead of a "no target" — the same trick as on the
+// other Pi project using this part.
+//
+// The cost is gestures: a swipe lasts 200-400 ms, which is one or two frames at 5 Hz, and a track
+// cannot be judged from that. Recognition switches itself off below GESTURE_MIN_FRAME_HZ rather
+// than publish nonsense. Both the rate and the mode can be changed at runtime over MQTT, so the
+// trade can be made from the Pi without a cable — see ha_mqtt.h.
+static const uint8_t TOF_FREQUENCY_HZ = 5;
+
+// Below this frame rate gesture recognition is disabled: there are not enough frames in a swipe to
+// tell one from a hand that simply appeared.
+static const uint8_t GESTURE_MIN_FRAME_HZ = 10;
 
 // How long each zone is allowed to collect light, in the sensor's default autonomous mode. Longer
 // means more photons back from far-away, dark or oblique surfaces — which is to say, it is the
@@ -51,6 +66,41 @@ static const uint8_t TOF_FREQUENCY_HZ = 15;
 // the frame rate, which the gesture tracker cannot afford — it only gets 3 to 8 frames per swipe
 // as it is.
 static const uint32_t TOF_INTEGRATION_TIME_MS = 10;
+
+// Autonomous mode fires the laser only during the integration window; continuous keeps it on for
+// the whole frame, which is the sensor's best ranging performance at the cost of current. Measured
+// against autonomous at 10 ms, in the same spot: usable zones per frame 10.0 -> 11.7, furthest
+// return 3064 -> 3207 mm. Integration time has no effect in continuous mode — the frame period
+// takes its place, which is why lowering the frame rate is the real lever.
+static const bool TOF_RANGING_CONTINUOUS = true;
+
+// The sensor's own motion detector, which runs alongside ranging and reports movement aggregated
+// onto a 4x4 map. It is computed inside the part from the raw histograms, so it sees things a
+// frame-to-frame comparison of the reported distances cannot.
+//
+// The window it watches has hard limits in the driver: no nearer than 400 mm, no further than
+// 4000 mm, and — the one that is easy to miss — no more than 1500 mm deep. Ask for more and the
+// whole call is refused with 127. This covers arm's length out to about where the usable range
+// ends in practice.
+// Off by default: with it configured the part stopped raising the data-ready interrupt entirely
+// and no frame ever arrived. Most likely it does not co-exist with continuous ranging, which ST's
+// own example does not use. It can be switched on at runtime over MQTT to try that out without
+// reflashing — which is the whole point of the settings being remote now.
+static const bool TOF_MOTION_INDICATOR = false;
+static const uint16_t TOF_MOTION_MIN_MM = 400;
+static const uint16_t TOF_MOTION_MAX_MM = 1900;
+
+// --- Raw frame streaming ---
+
+// Presence is not decided here any more. The whole grid goes to the Raspberry Pi over MQTT and the
+// Pi publishes occupancy to Home Assistant, because deciding "is somebody in the room" wants
+// minutes of history and real compute, and because the answer can then be changed without a USB
+// cable and a reflash. Gestures stay on this board: they are a closed loop with the LED strip at
+// 15 Hz and a Wi-Fi round trip would ruin them.
+//
+// Ten frames a second is plenty for a walking person and costs ~2 KB/s on a broker Home Assistant
+// shares. Publish at 0 to stop the stream; either can be set at runtime, see ha_mqtt.h.
+static const uint8_t FRAME_STREAM_HZ = 10;
 
 // --- Detection ---
 
@@ -96,6 +146,15 @@ static const uint8_t BACKGROUND_FRAMES = 30;
 // With no object in view the background creeps toward what is currently seen, so slow changes
 // (someone moves the sensor, the scene shifts) do not permanently blind the detector.
 static const float BACKGROUND_ADAPT_RATE = 0.02f;
+
+// ...but a zone that currently reads like an object is held back, because "no object in view" is a
+// verdict over the whole grid and a person at three metres lights only a zone or two — below
+// MIN_OCCUPIED_ZONES, so the frame counts as empty while those very zones are staring straight at
+// them. Left to adapt, their background reaches the person in about three seconds and he vanishes
+// from exactly the zones that could see him. So an object-like zone freezes instead, and only
+// starts adapting again once it has been stuck that way this long, at which point it is the scene
+// that changed and not somebody standing in it. 900 frames is a minute at 15 Hz.
+static const uint16_t BACKGROUND_RELEARN_FRAMES = 900;
 
 // --- Gesture thresholds ---
 

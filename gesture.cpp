@@ -9,6 +9,10 @@ static int32_t backgroundSum[TOF_RESOLUTION];
 static uint16_t backgroundCounts[TOF_RESOLUTION];
 static uint8_t backgroundFramesSeen = 0;
 
+// Consecutive frames each zone has read like an object while the frame as a whole counted as empty.
+// What decides whether a zone's background is allowed to drift — see adaptBackground().
+static uint16_t occupiedFrames[TOF_RESOLUTION];
+
 // The object currently in view, recomputed every frame — once at gesture range and once at the
 // wider presence range.
 static ObjectView currentObject;
@@ -68,6 +72,7 @@ void gestureReset() {
     memset(background, 0, sizeof(background));
     memset(backgroundSum, 0, sizeof(backgroundSum));
     memset(backgroundCounts, 0, sizeof(backgroundCounts));
+    memset(occupiedFrames, 0, sizeof(occupiedFrames));
 
     backgroundFramesSeen = 0;
 
@@ -202,13 +207,32 @@ static ObjectView measureObject(const VL53L5CX_ResultsData &data, int16_t maxDis
 
 // With nothing in view the background drifts toward what is being seen now, so a scene that changes
 // slowly (the sensor gets nudged, a chair is moved) does not blind the detector permanently.
+//
+// Except in zones that currently read like an object. This is called when the frame counts as
+// empty, and that is a verdict over the whole grid: at range a person lights fewer zones than
+// MIN_OCCUPIED_ZONES, so the frame reads empty while a couple of zones are looking right at him,
+// and adapting those is how he gets written into the background of the only zones that could see
+// him. Such a zone freezes until it has been stuck that way for BACKGROUND_RELEARN_FRAMES, which is
+// long enough that it is the furniture that moved rather than a person standing still.
 static void adaptBackground(const VL53L5CX_ResultsData &data) {
     for (uint8_t zone = 0; zone < TOF_RESOLUTION; zone++) {
         if (!isZoneValid(data, zone) || background[zone] == 0) {
             continue;
         }
 
-        float drift = float(data.distance_mm[zone] - background[zone]) * BACKGROUND_ADAPT_RATE;
+        int16_t distance = data.distance_mm[zone];
+
+        if (distance < background[zone] - OBJECT_MARGIN_MM) {
+            if (occupiedFrames[zone] < BACKGROUND_RELEARN_FRAMES) {
+                occupiedFrames[zone]++;
+
+                continue;
+            }
+        } else {
+            occupiedFrames[zone] = 0;
+        }
+
+        float drift = float(distance - background[zone]) * BACKGROUND_ADAPT_RATE;
 
         background[zone] += int16_t(drift);
     }

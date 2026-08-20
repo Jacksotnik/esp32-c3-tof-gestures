@@ -1,57 +1,85 @@
-# tof_gestures — hand gestures over a VL53L5CX, answered on a WS2812 strip
+# tof_gestures — a VL53L5CX zone grid on the wire, and gestures on the board
 
-Swipe left, right, up or down across the sensor, or push a hand toward it. The strip answers:
-swipes run a light along it in the direction of travel, up and down flash green and orange, a push
-flashes white. Between gestures a single dim pixel shows that something is in view, brightening as
-it comes closer.
+Two jobs, split by whether the answer needs history.
 
-## Home Assistant
+**On the board.** The sensor runs at its best-data settings and the whole 8x8 grid — every field it
+reports, not just the range — is published to MQTT for the Raspberry Pi to interpret. The board
+judges nothing about the room.
 
-The same detection doubles as a presence sensor. The node publishes over MQTT with HA discovery and
-appears as one device, `ESP32-C3 ToF Gestures`, with three entities:
+**Also on the board, because it has to be.** Gesture recognition: swipe left, right, up or down
+across the sensor, or push a hand toward it, and a 4-pixel strip answers within the same frame the
+hand is seen in. That loop cannot go over Wi-Fi, so it stays local — and it switches itself off when
+the sensor is slowed down for range, since a swipe crossing the field in two frames is not something
+worth guessing at.
 
-| Entity | Type | Notes |
+**On the Pi.** Presence, occupancy, and everything Home Assistant sees. Deciding whether somebody is
+in a room wants minutes of history and real memory; a microcontroller has neither, and getting that
+wrong on-device is what this rewrite came out of. The story is in "How presence ended up on the Pi".
+
+## Topics
+
+Everything is under a node id derived from the chip MAC, stable across reboots:
+
+| Topic | Direction | What |
 |---|---|---|
-| Presence | `binary_sensor`, `occupancy` | Reaches to `PRESENCE_MAX_MM` (4 m), the sensor's rated range. Holds for `PRESENCE_HOLD_MS` after the last sighting so it does not flap. |
-| Distance | `sensor`, `distance` (mm) | Distance to whatever is in view; `unknown` when the field is empty, never a stale value. |
-| Last gesture | `sensor` | The gesture name, with a `count` attribute so a repeat of the same gesture is still a change. |
+| `<node>/frames` | out | one packed frame, binary, 778 bytes for an 8x8 grid |
+| `<node>/gesture` | out | the gesture name the moment it is recognised, unretained |
+| `<node>/availability` | out | `online`, with `offline` as the MQTT Last Will |
+| `<node>/sensor` | out | the settings in force, retained JSON |
+| `<node>/sensor/set` | in | JSON to change them, e.g. `{"hz": 5, "continuous": true}` |
+| `<node>/frames/set` | in | frames per second to publish; `0` stops the stream |
 
-Gestures also go to `<node_id>/gesture` unretained — that is the topic to trigger an HA automation
-on. Unretained on purpose: a retained gesture would re-fire on every HA restart.
+The board publishes no Home Assistant discovery of its own. It used to, and the retained configs are
+actively cleared on connect so the entities do not linger greyed out beside the Pi's.
 
-Availability uses an MQTT LWT, so if the node drops off, HA marks it unavailable instead of leaving
-presence stuck at `ON`.
+`sensor/set` is the important one: frame rate, ranging mode, integration time and the motion detector
+can all be changed from the Pi, live, without a cable. Reconfiguring stops ranging, applies the
+change, restarts, and relearns the gesture background — a couple of seconds of no frames.
 
-### Presence range is not gesture range
+### What a frame carries
 
-The two use separate distance caps, and the gap between them is what makes the thing work at all.
-Gestures stop at `GESTURE_MAX_MM` (500 mm), about the length of an outstretched arm. Presence runs
-to `PRESENCE_MAX_MM` (4 m), the sensor's full rated range, because a person standing three metres
-away is still occupancy.
+Per zone, in raw sensor order: `distance_mm`, `target_status`, `signal_kcps`, `ambient_kcps`,
+`range_sigma_mm`, `reflectance`, `nb_target`. Then the sensor's 32-entry motion map. The exact byte
+layout is documented at the top of `ha_mqtt.h`.
 
-That gesture cap is not a nicety, it is load-bearing — see "Why the gesture view is a shallow slab".
+Two of those matter more than they look. `signal` against `ambient` is the actual signal-to-noise of
+that zone — a zone reading 5 kcps of return against 20 kcps of daylight is guessing, whatever its
+status says. And `range_sigma_mm` is the sensor's own error bar: 4-8 mm where the return is strong,
+23-40 mm where it is marginal. Neither was available to the on-board logic, and both are exactly
+what a decision about a far-away, poorly-lit person should be weighted by.
 
-Both still require a zone to read `OBJECT_MARGIN_MM` (250 mm) closer than its own learned
-background, so widening the presence range does not by itself make the sensor jumpy. What it does
-change is background adaptation: the background is only allowed to drift while the *presence* view
-is empty. Adapting against the gesture view instead would quietly learn away anyone standing beyond
-arm's reach, and occupancy would go off with the person still in the room.
+Distances in zones the sensor rejected are **stale buffer content, not measurements** — checked
+directly: across 170 frames every permanently-rejected zone sat frozen on a single value, spread
+zero. There is no hidden signal to recover there.
 
-What actually limits presence in a given spot is not that number, though — it is whatever the
-sensor is pointed at. A zone only reports presence for something `OBJECT_MARGIN_MM` nearer than its
-own background, so a wall 1.5 m away caps that zone at about 1.25 m however high the cap is set.
-Point the unit down the long axis of a room, not at the nearest wall, and the 4 m is real; point it
-at a bookcase and it is not. The exception is zones that never saw anything at all while learning:
-those count as open space and reach all the way out.
+## Getting the most out of the grid
 
-Reaching the far end also needs light. In the sensor's default autonomous mode each zone integrates
-for 5 ms, and distant, dark or oblique surfaces come back as invalid rather than as a range.
-`TOF_INTEGRATION_TIME_MS` doubles that to 10 ms. The ceiling is the frame period — an 8x8 frame is
-four sub-frames, so the cost is 4 x integration plus about 4 ms of overhead against the 66 ms that
-15 Hz allows. Measured on this build, 10 ms leaves the frame rate at 15.2 fps.
+The settings that buy range and the settings that buy frame rate are the same settings pulling in
+opposite directions, and this build is tuned for the former:
 
-The network is brought up *after* the sensor and background calibration, and nothing waits on it:
-with no Wi-Fi the gestures and the strip work exactly the same, the node just publishes nothing.
+- **Continuous ranging.** The laser is on for the whole frame instead of only during an integration
+  window. Measured against autonomous at 10 ms, same spot: usable zones per frame 10.0 -> 11.7.
+- **5 Hz, not 15.** In continuous mode the frame period *is* the exposure, so a slower frame is a
+  longer one — 200 ms of light per zone instead of 66. Measured, same spot: usable readings
+  64.3% -> **78.5%**, usable zones per frame 41 -> **50 of 64**.
+
+Both are live-adjustable from the Pi, so the trade can be made from the other end of the house.
+
+### What actually limits the range
+
+Not the algorithm, and not the 4 m on the datasheet — that figure is a white 88%-reflective target
+in darkness. A person in dark clothing in a lit room is a far worse target, and about 2.5 m is what
+this part delivers.
+
+Two things make it much worse, both learned the hard way:
+
+- **Do not point it at a window.** Daylight is a powerful 940 nm source, which is exactly where this
+  sensor listens, and glass returns the pulse specularly or not at all. Same board, same settings,
+  aimed at a window versus an interior wall: usable readings **15.5% versus 64.3%**. It also means
+  the thing behaves differently at noon and at midnight, which reads as random flakiness.
+- **Whatever it faces is a wall it cannot see past.** Detection is relative to a learned background,
+  so a sofa at 1.65 m caps those zones at about 1.4 m. Measured: presence first triggered at
+  1395 mm and never beyond, in a room where the person was walking at 2 to 4 m.
 
 ### Credentials
 
@@ -202,9 +230,13 @@ Everything adjustable is in `config.h`. The ones that matter in practice:
 | `TRACK_MAX_DURATION_MS` | When to give up on a track and wait for the field to clear. |
 | `TOF_INTEGRATION_TIME_MS` | Light collected per zone. Raises presence reach; too high and the frame rate quietly drops. |
 | `LED_REVERSE` | Set when the strip's data-in end is on the right, so effects still run left to right. |
+| `TOF_FREQUENCY_HZ` | Frame rate, and in continuous mode the exposure with it. Lower is more range and fewer gestures. |
+| `TOF_RANGING_CONTINUOUS` | Laser on for the whole frame. More light, more current, integration time ignored. |
+| `GESTURE_MIN_FRAME_HZ` | Below this the tracker is switched off rather than allowed to guess. |
+| `FRAME_STREAM_HZ` | How much of the sensor's output reaches MQTT. Rounded to a whole divisor of the frame rate. |
 | `IDLE_SHOW_PRESENCE` | Set false for a strip that stays dark until a gesture fires. |
 
-## Why the gesture view is a shallow slab
+## How presence ended up on the Pi
 
 This was first brought up with the sensor pointing at the ceiling, where the only thing that ever
 entered the frame was a hand. Putting it in a box on a desk, facing the person using it, broke
@@ -222,10 +254,18 @@ The centre of mass made it worse. It is averaged over every occupied zone, so a 
 zones at 250 mm was pulled back toward a chest covering twenty-five at 830 mm. Over the whole
 32-second track the centre drifted 1.9 zones sideways, against a swipe threshold of 2.
 
-`GESTURE_MAX_MM` fixes both at once, and it has to be applied per zone, *before* the centre of mass
-is computed — not as a filter on the finished object. Zones beyond the cap simply do not exist as
-far as gestures are concerned, so the torso is neither in the average nor in the track. Presence
-still sees all of it, which is the point of keeping the two ranges apart.
+`GESTURE_MAX_MM` fixes that for gestures, and it has to be applied per zone, *before* the centre of
+mass is computed — not as a filter on the finished object. Zones beyond the cap simply do not exist
+as far as gestures are concerned, so the torso is neither in the average nor in the track.
+
+Presence was a different matter, and the shallow slab is no answer for it. Two more rounds of
+measurement said why: the range that occupancy needs is capped by whatever furniture the sensor
+faces, and by daylight, and by the reflectance of clothing — none of which a threshold fixes. Worse,
+the background adaptation was quietly making it harder. It ran whenever the *frame* counted as
+empty, which at range is most of the time, since a person three metres away lights fewer zones than
+the threshold; so it adapted the very zones that could see them, and wrote them into the background
+in about three seconds. That is fixed here too, but the deeper problem stands: this decision wants
+a long memory and a view of signal-to-noise, and neither fits on the board. It is the Pi's now.
 
 Two smaller guards came out of the same session:
 

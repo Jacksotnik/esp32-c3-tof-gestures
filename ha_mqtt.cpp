@@ -7,28 +7,49 @@
 #include "net.h"
 #include "ha_mqtt.h"
 
-// --- Home Assistant MQTT Discovery layout ---
-// One HA device groups the entities. The node id is derived from the chip MAC, so it is stable
-// across reboots (HA re-attaches to the same entities) and unique per board. Same shape as the
-// meteo_ha node on this broker.
-static const char *DISCOVERY_PREFIX = "homeassistant";
+// The node id comes from the chip MAC, so it is stable across reboots and unique per board. It is
+// what the Pi addresses this unit by, and it prefixes every topic.
 static const char *ONLINE = "online";
 static const char *OFFLINE = "offline";
+
+// Retained discovery configs this board used to publish, before Home Assistant became the Pi's
+// business alone. An empty retained payload is how HA is told to forget an entity; without it the
+// three would hang around greyed out for good and collide with the Pi's own.
+static const char *RETIRED_DISCOVERY[] = {
+    "homeassistant/binary_sensor/%s/presence/config",
+    "homeassistant/sensor/%s/distance/config",
+    "homeassistant/sensor/%s/gesture/config",
+};
 
 static WiFiClient wifiClient;
 static PubSubClient mqtt(wifiClient);
 
 static String nodeId;          // e.g. "esp32c3_tofgest_a1b2c3"
-static String stateTopic;      // "<nodeId>/state"
 static String gestureTopic;    // "<nodeId>/gesture"
 static String availTopic;      // "<nodeId>/availability"
+static String frameTopic;      // "<nodeId>/frames"
+static String frameRateTopic;  // "<nodeId>/frames/set"
+static String sensorTopic;     // "<nodeId>/sensor"
+static String sensorSetTopic;  // "<nodeId>/sensor/set"
+
+// Filled by the MQTT callback, picked up by loop(). See haTakeSensorRequest().
+static SensorRequest pendingRequest;
+static bool requestPending = false;
+
+// How many sensor frames to skip between published ones. Derived from the requested rate rather
+// than timed, so the stream lands on real frames instead of drifting against them.
+// What the sensor is actually running with. The sketch updates it once a request has been applied.
+static SensorRequest currentSensor = {TOF_FREQUENCY_HZ, TOF_RANGING_CONTINUOUS,
+                                      uint16_t(TOF_INTEGRATION_TIME_MS), TOF_MOTION_INDICATOR};
+
+static bool motionActive = false;
+
+static uint8_t framesPerPublish = 1;
+static uint8_t framesSinceSent = 0;
+static uint32_t frameCounter = 0;
 
 static unsigned long lastAttemptMs = 0;
 static const unsigned long RECONNECT_EVERY_MS = 5000;
-
-static PresenceState lastState = {false, -1};
-static String lastGesture = "none";
-static uint32_t gestureCount = 0;
 
 static String macSuffix() {
     uint64_t mac = ESP.getEfuseMac();              // 48-bit, unique per chip
@@ -40,105 +61,110 @@ static String macSuffix() {
     return String(buf);
 }
 
-static void addDevice(JsonDocument &doc) {
-    JsonObject device = doc["device"].to<JsonObject>();
-    JsonArray identifiers = device["identifiers"].to<JsonArray>();
-
-    identifiers.add(nodeId);
-
-    device["name"] = "ESP32-C3 ToF Gestures";
-    device["manufacturer"] = "Espressif";
-    device["model"] = "ESP32-C3 SuperMini + VL53L5CX";
-    device["sw_version"] = FIRMWARE_VERSION;
-}
-
-static void publishOneDiscovery(const char *component, const char *key, JsonDocument &doc) {
-    doc["unique_id"] = nodeId + "_" + key;
-    doc["state_topic"] = stateTopic;
-    doc["availability_topic"] = availTopic;
-    doc["payload_available"] = ONLINE;
-    doc["payload_not_available"] = OFFLINE;
-
-    addDevice(doc);
-
-    String topic = String(DISCOVERY_PREFIX) + "/" + component + "/" + nodeId + "/" + key + "/config";
-
-    char payload[768];
-    size_t length = serializeJson(doc, payload, sizeof(payload));
-
-    bool ok = mqtt.publish(topic.c_str(), (const uint8_t *)payload, length, true);
-
-    Serial.printf("mqtt: discovery %s -> %s\n", key, ok ? "ok" : "FAILED");
-}
-
-static void publishDiscovery() {
-    {
-        JsonDocument doc;
-        doc["name"] = "Presence";
-        doc["device_class"] = "occupancy";
-        doc["value_template"] = "{{ value_json.presence }}";
-        doc["payload_on"] = "ON";
-        doc["payload_off"] = "OFF";
-
-        publishOneDiscovery("binary_sensor", "presence", doc);
+// A rate of 0 stops the stream. Anything else is rounded to a whole divisor of the sensor's frame
+// rate, because that is all the sensor can actually deliver — asking for 10 out of 15 gets 7.5.
+static void setFrameRate(uint8_t requestedHz) {
+    if (requestedHz == 0) {
+        framesPerPublish = 0;
+        Serial.println("mqtt: frame stream stopped");
+        return;
     }
 
-    {
-        JsonDocument doc;
-        doc["name"] = "Distance";
-        doc["device_class"] = "distance";
-        doc["unit_of_measurement"] = "mm";
-        doc["state_class"] = "measurement";
-        // An empty field of view has no distance at all; it must read unknown rather than hold the
-        // last value, which would look like something is still standing there.
-        doc["value_template"] =
-            "{{ value_json.distance if value_json.distance is not none else 'unknown' }}";
+    uint8_t divisor = (currentSensor.frequencyHz + requestedHz / 2) / requestedHz;
 
-        publishOneDiscovery("sensor", "distance", doc);
-    }
+    framesPerPublish = divisor < 1 ? 1 : divisor;
 
-    {
-        JsonDocument doc;
-        doc["name"] = "Last gesture";
-        doc["icon"] = "mdi:gesture-swipe";
-        doc["value_template"] = "{{ value_json.gesture }}";
-        // The same gesture repeated is still news, so the count rides along as an attribute and
-        // gives automations something that always changes.
-        doc["json_attributes_topic"] = stateTopic;
-        doc["json_attributes_template"] = "{{ {'count': value_json.gesture_count} | tojson }}";
+    Serial.printf("mqtt: frame stream every %u sensor frames, about %.1f Hz\n",
+                  framesPerPublish, float(currentSensor.frequencyHz) / float(framesPerPublish));
+}
 
-        publishOneDiscovery("sensor", "gesture", doc);
+static void retireOldDiscovery() {
+    for (uint8_t i = 0; i < sizeof(RETIRED_DISCOVERY) / sizeof(RETIRED_DISCOVERY[0]); i++) {
+        char topic[128];
+        snprintf(topic, sizeof(topic), RETIRED_DISCOVERY[i], nodeId.c_str());
+
+        mqtt.publish(topic, (const uint8_t *)"", 0, true);
     }
 }
 
-static void publishState() {
+// PubSubClient hands over the raw payload, which is not null-terminated.
+static String payloadToString(const uint8_t *payload, unsigned int length) {
+    String text;
+    text.reserve(length);
+
+    for (unsigned int i = 0; i < length; i++) {
+        text += char(payload[i]);
+    }
+
+    text.trim();
+
+    return text;
+}
+
+static void handleSensorRequest(const String &json) {
     JsonDocument doc;
 
-    doc["presence"] = lastState.present ? "ON" : "OFF";
+    DeserializationError error = deserializeJson(doc, json);
 
-    if (lastState.distanceMm < 0) {
-        doc["distance"] = nullptr;
-    } else {
-        doc["distance"] = lastState.distanceMm;
+    if (error) {
+        Serial.printf("mqtt: sensor request is not JSON (%s)\n", error.c_str());
+        return;
     }
 
-    doc["gesture"] = lastGesture;
-    doc["gesture_count"] = gestureCount;
+    // Whatever the message leaves out keeps its current value, so a one-field message changes one
+    // thing and nothing else.
+    SensorRequest request = currentSensor;
 
-    char payload[192];
-    size_t length = serializeJson(doc, payload, sizeof(payload));
+    request.frequencyHz = doc["hz"] | request.frequencyHz;
+    request.continuousRanging = doc["continuous"] | request.continuousRanging;
+    request.integrationMs = doc["integration_ms"] | request.integrationMs;
+    request.motionIndicator = doc["motion"] | request.motionIndicator;
 
-    mqtt.publish(stateTopic.c_str(), (const uint8_t *)payload, length, true);
+    if (request.frequencyHz < 1 || request.frequencyHz > 15) {
+        Serial.printf("mqtt: ignoring frequency %u; the part does 1..15 Hz at 8x8\n",
+                      request.frequencyHz);
+        return;
+    }
+
+    pendingRequest = request;
+    requestPending = true;
+
+    Serial.printf("mqtt: sensor asked for %u Hz, %s\n", request.frequencyHz,
+                  request.continuousRanging ? "continuous" : "autonomous");
+}
+
+static void onMessage(char *topic, uint8_t *payload, unsigned int length) {
+    String text = payloadToString(payload, length);
+
+    if (sensorSetTopic == topic) {
+        handleSensorRequest(text);
+        return;
+    }
+
+    if (frameRateTopic != topic) {
+        return;
+    }
+
+    long requested = text.toInt();
+
+    if (requested < 0 || requested > currentSensor.frequencyHz) {
+        Serial.printf("mqtt: ignoring frame rate \"%s\"; 0..%u is the range\n",
+                      text.c_str(), currentSensor.frequencyHz);
+        return;
+    }
+
+    setFrameRate(uint8_t(requested));
 }
 
 static void onConnected() {
     Serial.println("mqtt: connected");
 
     mqtt.publish(availTopic.c_str(), ONLINE, true);
+    mqtt.subscribe(frameRateTopic.c_str());
+    mqtt.subscribe(sensorSetTopic.c_str());
 
-    // (Re)publish discovery on every connect so HA re-discovers after either side restarts.
-    publishDiscovery();
-    publishState();
+    haPublishSensorConfig(currentSensor);
+    retireOldDiscovery();
 }
 
 static void reconnect() {
@@ -164,12 +190,24 @@ static void reconnect() {
 
 void haBegin() {
     nodeId = "esp32c3_tofgest_" + macSuffix();
-    stateTopic = nodeId + "/state";
     gestureTopic = nodeId + "/gesture";
     availTopic = nodeId + "/availability";
+    frameTopic = nodeId + "/frames";
+    frameRateTopic = nodeId + "/frames/set";
+    sensorTopic = nodeId + "/sensor";
+    sensorSetTopic = nodeId + "/sensor/set";
 
     mqtt.setServer(MQTT_HOST, MQTT_PORT);
-    mqtt.setBufferSize(1024);   // HA discovery payloads exceed PubSubClient's 256-byte default
+    mqtt.setCallback(onMessage);
+
+    mqtt.setBufferSize(1280);   // a frame is 778 bytes, well past PubSubClient's 256-byte default
+
+    // publish() writes to the socket inline, so a broker that stops reading blocks this loop — and
+    // this loop also drives the LED strip. The default 15 s would look exactly like the firmware
+    // hanging; one second is still ugly but survivable, and frames are cheap to drop.
+    mqtt.setSocketTimeout(1);
+
+    setFrameRate(FRAME_STREAM_HZ);
 
     Serial.printf("mqtt: node id %s\n", nodeId.c_str());
 }
@@ -191,26 +229,139 @@ bool haConnected() {
     return mqtt.connected();
 }
 
-void haPublishPresence(const PresenceState &state) {
-    lastState = state;
-
+void haPublishGesture(const char *gesture) {
     if (!mqtt.connected()) {
-        return;   // the state goes out on reconnect
+        return;   // a gesture is a moment; there is nothing sensible to send later
     }
 
-    publishState();
+    mqtt.publish(gestureTopic.c_str(), gesture, false);
 }
 
-void haPublishGesture(const char *gesture) {
-    lastGesture = gesture;
-    gestureCount++;
+void haSetMotionActive(bool active) {
+    motionActive = active;
+}
+
+uint8_t haFrameRateHz() {
+    if (framesPerPublish == 0) {
+        return 0;
+    }
+
+    return currentSensor.frequencyHz / framesPerPublish;
+}
+
+void haPublishSensorConfig(const SensorRequest &config) {
+    currentSensor = config;
 
     if (!mqtt.connected()) {
+        return;   // it goes out on connect
+    }
+
+    JsonDocument doc;
+
+    doc["hz"] = config.frequencyHz;
+    doc["continuous"] = config.continuousRanging;
+    doc["integration_ms"] = config.integrationMs;
+    doc["motion"] = motionActive;
+    doc["stream_hz"] = haFrameRateHz();
+    doc["grid"] = TOF_GRID_SIZE;
+    doc["firmware"] = FIRMWARE_VERSION;
+
+    char payload[192];
+    size_t length = serializeJson(doc, payload, sizeof(payload));
+
+    mqtt.publish(sensorTopic.c_str(), (const uint8_t *)payload, length, true);
+}
+
+bool haTakeSensorRequest(SensorRequest &request) {
+    if (!requestPending) {
+        return false;
+    }
+
+    requestPending = false;
+    request = pendingRequest;
+
+    return true;
+}
+
+// Little-endian appenders. Both the C3 and the Pi are little-endian, so neither side swaps bytes.
+static void appendU8(uint8_t *packet, uint16_t &offset, uint8_t value) {
+    packet[offset++] = value;
+}
+
+static void appendU16(uint8_t *packet, uint16_t &offset, uint16_t value) {
+    packet[offset++] = uint8_t(value);
+    packet[offset++] = uint8_t(value >> 8);
+}
+
+// Signal, ambient and motion come out of the driver as 32-bit counts. Nothing this sensor reports
+// in a room comes near 65535, and halving the packet is worth the saturation.
+static uint16_t saturate(uint32_t value) {
+    return value > 65535 ? 65535 : uint16_t(value);
+}
+
+void haPublishFrame(const VL53L5CX_ResultsData &data, uint8_t zoneCount) {
+    if (framesPerPublish == 0 || !mqtt.connected()) {
         return;
     }
 
-    // Unretained: a gesture is a moment, and a retained one would re-fire on every HA restart.
-    mqtt.publish(gestureTopic.c_str(), gesture, false);
+    framesSinceSent++;
 
-    publishState();
+    if (framesSinceSent < framesPerPublish) {
+        return;
+    }
+
+    framesSinceSent = 0;
+    frameCounter++;
+
+    // Layout is documented in ha_mqtt.h.
+    static uint8_t packet[16 + TOF_RESOLUTION * 11 + 64];
+
+    uint16_t offset = 0;
+
+    appendU8(packet, offset, 2);                 // format version
+    appendU8(packet, offset, TOF_GRID_SIZE);
+    appendU16(packet, offset, uint16_t(frameCounter));
+    appendU16(packet, offset, uint16_t(frameCounter >> 16));
+    appendU8(packet, offset, currentSensor.frequencyHz);
+
+    uint8_t flags = 0;
+    flags |= currentSensor.continuousRanging ? 0x01 : 0x00;
+    flags |= motionActive ? 0x02 : 0x00;
+    appendU8(packet, offset, flags);
+
+    appendU16(packet, offset, currentSensor.integrationMs);
+
+    for (uint8_t zone = 0; zone < zoneCount; zone++) {
+        appendU16(packet, offset, uint16_t(data.distance_mm[zone]));
+    }
+
+    for (uint8_t zone = 0; zone < zoneCount; zone++) {
+        appendU8(packet, offset, data.target_status[zone]);
+    }
+
+    for (uint8_t zone = 0; zone < zoneCount; zone++) {
+        appendU16(packet, offset, saturate(data.signal_per_spad[zone]));
+    }
+
+    for (uint8_t zone = 0; zone < zoneCount; zone++) {
+        appendU16(packet, offset, saturate(data.ambient_per_spad[zone]));
+    }
+
+    for (uint8_t zone = 0; zone < zoneCount; zone++) {
+        appendU16(packet, offset, data.range_sigma_mm[zone]);
+    }
+
+    for (uint8_t zone = 0; zone < zoneCount; zone++) {
+        appendU8(packet, offset, data.reflectance[zone]);
+    }
+
+    for (uint8_t zone = 0; zone < zoneCount; zone++) {
+        appendU8(packet, offset, data.nb_target_detected[zone]);
+    }
+
+    for (uint8_t aggregate = 0; aggregate < 32; aggregate++) {
+        appendU16(packet, offset, saturate(data.motion_indicator.motion[aggregate]));
+    }
+
+    mqtt.publish(frameTopic.c_str(), packet, offset, false);
 }

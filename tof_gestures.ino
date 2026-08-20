@@ -15,6 +15,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <SparkFun_VL53L5CX_Library.h>
+#include <vl53l5cx_plugin_motion_indicator.h>
 
 #include "config.h"
 #include "gesture.h"
@@ -25,6 +26,28 @@
 static SparkFun_VL53L5CX tof;
 static VL53L5CX_ResultsData tofData;      // ~1.5 KB, kept global rather than on the stack
 
+// The sensor's built-in motion detector. Not exposed by the SparkFun wrapper, so it is driven
+// through the ST driver directly, which the wrapper leaves reachable as tof.Dev.
+static VL53L5CX_Motion_Configuration motionConfig;
+
+// What the sensor is set to right now. The Pi can change it over MQTT; see applySensorConfig().
+static SensorRequest sensorConfig = {TOF_FREQUENCY_HZ, TOF_RANGING_CONTINUOUS,
+                                     uint16_t(TOF_INTEGRATION_TIME_MS), TOF_MOTION_INDICATOR};
+
+// A swipe lasts two or three frames at best once the sensor is slowed down for range, which is not
+// enough to tell a gesture from a hand that merely appeared. Below the threshold the tracker is
+// left alone entirely rather than allowed to guess.
+static bool gesturesUsable = true;
+
+// Whether the sensor is currently ranging. Stopping one that never started leaves the driver
+// polling for an answer that will not come, which hangs the boot — so the first configuration
+// must not try.
+static bool sensorRanging = false;
+
+// Whether the motion detector actually came up. Wanting it and having it are different things —
+// the driver refuses a window it does not like — and the Pi needs to know which it got.
+static bool motionActive = false;
+
 // INT is a brief pulse rather than a level held until the data is read, so it has to be caught by
 // an interrupt. The handler only raises a flag; the read itself happens in loop().
 static volatile bool frameReady = false;
@@ -34,14 +57,6 @@ static bool backgroundReady = false;
 #if DEBUG_TRACKS
 static uint32_t lastTrackSequenceSeen = 0;
 #endif
-
-// --- Presence tracking ---
-// Occupancy is deliberately slower than gesture detection: it holds for a while after the last
-// sighting so HA sees a steady state rather than every flicker of the field of view.
-static bool presenceReported = false;
-static uint32_t lastSeenMs = 0;
-static uint32_t lastPublishMs = 0;
-static int16_t lastPublishedDistanceMm = -1;
 
 static void IRAM_ATTR onTofInterrupt() {
     frameReady = true;
@@ -91,28 +106,88 @@ static bool startSensor() {
         return false;
     }
 
+    return true;
+}
+
+// Everything that can be changed after the firmware is loaded. Ranging has to be stopped while any
+// of it is written, so this also restarts it — and the caller relearns the background afterwards,
+// since the scene is measured with whatever settings were in force at the time.
+static bool applySensorConfig(const SensorRequest &config) {
+    if (sensorRanging) {
+        tof.stopRanging();
+        sensorRanging = false;
+        delay(10);
+    }
+
     if (!tof.setResolution(TOF_RESOLUTION)) {
         Serial.println("sensor: setResolution failed");
         return false;
     }
 
-    if (!tof.setRangingFrequency(TOF_FREQUENCY_HZ)) {
-        Serial.println("sensor: setRangingFrequency failed");
+    if (!tof.setRangingFrequency(config.frequencyHz)) {
+        Serial.printf("sensor: setRangingFrequency(%u) failed\n", config.frequencyHz);
         return false;
     }
 
-    // After resolution and frequency, because what fits depends on both. More light per zone is
-    // what gets presence out towards the sensor's rated range instead of thinning into invalid
-    // zones — see the note in config.h.
-    if (!tof.setIntegrationTime(TOF_INTEGRATION_TIME_MS)) {
-        Serial.println("sensor: setIntegrationTime failed");
-        return false;
+    // Integration time and continuous mode are alternatives, not a pair: in continuous mode the
+    // laser is on for the whole frame, so the frame period is the exposure and the integration
+    // setting is ignored. Which is why slowing the sensor down is what buys range.
+    if (config.continuousRanging) {
+        if (!tof.setRangingMode(SF_VL53L5CX_RANGING_MODE::CONTINUOUS)) {
+            Serial.println("sensor: setRangingMode(CONTINUOUS) failed");
+            return false;
+        }
+    } else {
+        if (!tof.setRangingMode(SF_VL53L5CX_RANGING_MODE::AUTONOMOUS)) {
+            Serial.println("sensor: setRangingMode(AUTONOMOUS) failed");
+            return false;
+        }
+
+        if (!tof.setIntegrationTime(config.integrationMs)) {
+            Serial.printf("sensor: setIntegrationTime(%u) failed\n", config.integrationMs);
+            return false;
+        }
     }
+
+    motionActive = false;
+
+    if (config.motionIndicator) {
+        // These two go together. init() fills the config struct but, thanks to an inverted test in
+        // the ST driver, only writes it to the part when it fails; set_distance_motion() is what
+        // actually pushes the whole thing down. Calling init() alone configures nothing.
+        uint8_t status = vl53l5cx_motion_indicator_init(tof.Dev, &motionConfig,
+                                                        VL53L5CX_RESOLUTION_8X8);
+
+        if (status == 0) {
+            status = vl53l5cx_motion_indicator_set_distance_motion(tof.Dev, &motionConfig,
+                                                                   TOF_MOTION_MIN_MM,
+                                                                   TOF_MOTION_MAX_MM);
+        }
+
+        motionActive = status == 0;
+
+        if (!motionActive) {
+            Serial.printf("sensor: motion indicator refused (%u); ranging without it. The window "
+                          "must be 400..4000 mm and no more than 1500 mm deep\n", status);
+        }
+    }
+
+    haSetMotionActive(motionActive);
 
     if (!tof.startRanging()) {
         Serial.println("sensor: startRanging failed");
         return false;
     }
+
+    sensorRanging = true;
+    sensorConfig = config;
+    gesturesUsable = config.frequencyHz >= GESTURE_MIN_FRAME_HZ;
+
+    Serial.printf("sensor: %ux%u at %u Hz, %s, motion %s, gestures %s\n",
+                  TOF_GRID_SIZE, TOF_GRID_SIZE, config.frequencyHz,
+                  config.continuousRanging ? "continuous" : "autonomous",
+                  motionActive ? "on" : "off",
+                  gesturesUsable ? "on" : "off (frame rate too low)");
 
     return true;
 }
@@ -242,11 +317,9 @@ void setup() {
 
     tof.setErrorCallback(reportSensorError);
 
-    if (!startSensor()) {
+    if (!startSensor() || !applySensorConfig(sensorConfig)) {
         effectsFailForever("sensor did not start - check SDA/SCL/LPn wiring and 3V3 supply");
     }
-
-    Serial.printf("sensor: ranging at %ux%u, %u Hz\n", TOF_GRID_SIZE, TOF_GRID_SIZE, TOF_FREQUENCY_HZ);
 
     gestureReset();
     learnBackground();
@@ -262,45 +335,29 @@ void setup() {
     netBegin();
 
     haBegin();
+    haPublishSensorConfig(sensorConfig);
 }
 
-// Presence is derived from the same object the gestures use, but smoothed over time and published
-// only when it actually changes — or periodically, so Home Assistant can tell the value is fresh.
-static void updatePresence(const ObjectView &object) {
-    uint32_t now = millis();
+// The Pi can retune the sensor over MQTT. Applied here rather than in the MQTT callback: it stops
+// ranging, talks I2C and relearns the scene, none of which belongs inside a network callback.
+static void applyPendingSensorRequest() {
+    SensorRequest request;
 
-    if (object.present) {
-        lastSeenMs = now;
-    }
-
-    bool presentNow = lastSeenMs != 0 && (now - lastSeenMs) < PRESENCE_HOLD_MS;
-
-    int16_t distanceMm = object.present ? object.distanceMm : -1;
-
-    bool presenceChanged = presentNow != presenceReported;
-
-    bool distanceMoved = distanceMm >= 0 && lastPublishedDistanceMm >= 0 &&
-                         abs(distanceMm - lastPublishedDistanceMm) >= DISTANCE_PUBLISH_DELTA_MM;
-
-    bool distanceDue = distanceMoved && (now - lastPublishMs) >= DISTANCE_PUBLISH_MS;
-
-    bool republishDue = (now - lastPublishMs) >= PRESENCE_REPUBLISH_MS;
-
-    if (!presenceChanged && !distanceDue && !republishDue) {
+    if (!haTakeSensorRequest(request)) {
         return;
     }
 
-    presenceReported = presentNow;
-    lastPublishedDistanceMm = distanceMm;
-    lastPublishMs = now;
-
-    if (presenceChanged) {
-        Serial.printf("presence: %s\n", presentNow ? "detected" : "clear");
+    if (!applySensorConfig(request)) {
+        Serial.println("sensor: the requested settings were refused; restoring what worked");
+        applySensorConfig(sensorConfig);
     }
 
-    PresenceState state{presentNow, distanceMm};
+    // The background was measured with the old settings, and a different exposure gives different
+    // readings — including in which zones there are readings at all.
+    gestureReset();
+    learnBackground();
 
-    haPublishPresence(state);
+    haPublishSensorConfig(sensorConfig);
 }
 
 void loop() {
@@ -308,12 +365,14 @@ void loop() {
         frameReady = false;
 
         if (tof.getRangingData(&tofData)) {
-            Gesture gesture = gestureUpdate(tofData);
+            // The whole grid goes to the Pi unfiltered, every field the sensor reports. Deciding
+            // what any of it means is the Pi's job now.
+            haPublishFrame(tofData, TOF_RESOLUTION);
 
-            ObjectView object = gestureCurrentObject();
+            Gesture gesture = gesturesUsable ? gestureUpdate(tofData) : Gesture::NONE;
 
-            effectsSetIdle(object);
-            updatePresence(gesturePresenceObject());
+            effectsSetIdle(gesturesUsable ? gestureCurrentObject()
+                                          : ObjectView{false, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0});
 
 #if DEBUG_CALIBRATION
             logFrameRate();
@@ -349,4 +408,6 @@ void loop() {
 
     netLoop();
     haLoop();
+
+    applyPendingSensorRequest();
 }
