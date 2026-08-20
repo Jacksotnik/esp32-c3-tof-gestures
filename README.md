@@ -36,6 +36,22 @@ actively cleared on connect so the entities do not linger greyed out beside the 
 can all be changed from the Pi, live, without a cable. Reconfiguring stops ranging, applies the
 change, restarts, and relearns the gesture background — a couple of seconds of no frames.
 
+### What it costs the broker
+
+Worth knowing before leaving it running on a broker Home Assistant shares, and worth knowing that
+slowing the sensor down did *not* reduce it — the packet grew four times over while the rate fell
+by three:
+
+| | frames to MQTT | packet | traffic | per day |
+|---|---|---|---|---|
+| distance and status only, 7.5 Hz | 7.5/s | 198 B | 1.5 KB/s | 128 MB |
+| every field, 5 Hz | 5/s | 778 B | 3.9 KB/s | 336 MB |
+| every field, published every third frame | 1.7/s | 778 B | 1.3 KB/s | **112 MB** |
+
+The two rates are independent, which is the point: exposure comes from the *sensor's* frame period,
+so the stream can be thinned without costing any data quality at all. Run the sensor at 5 Hz and
+publish at 2 (`frames/set`) for everyday use; turn the stream up when recording for analysis.
+
 ### What a frame carries
 
 Per zone, in raw sensor order: `distance_mm`, `target_status`, `signal_kcps`, `ambient_kcps`,
@@ -77,6 +93,21 @@ Two things make it much worse, both learned the hard way:
   sensor listens, and glass returns the pulse specularly or not at all. Same board, same settings,
   aimed at a window versus an interior wall: usable readings **15.5% versus 64.3%**. It also means
   the thing behaves differently at noon and at midnight, which reads as random flakiness.
+
+  This one is *measurable*, and that is what `ambient_kcps` is for. Aimed at a window with the wall
+  beside it, the ambient map shows the window corner at 159-322 kcps/SPAD against 16-60 everywhere
+  else, and zone reliability collapses in lockstep:
+
+  | ambient per SPAD | zones | mean reliability |
+  |---|---|---|
+  | under 40 kcps | 37 | 41.5% |
+  | 40-80 | 17 | 19.4% |
+  | 80-160 | 6 | **0%** |
+  | over 160 | 4 | **0%** |
+
+  Above roughly 80 kcps/SPAD a zone returns nothing at all, without exception. Since ambient is
+  measured every frame and the sun moves, whatever consumes these frames can mask blinded zones as
+  they blind — rather than behaving differently twice a day for no visible reason.
 - **Whatever it faces is a wall it cannot see past.** Detection is relative to a learned background,
   so a sofa at 1.65 m caps those zones at about 1.4 m. Measured: presence first triggered at
   1395 mm and never beyond, in a room where the person was walking at 2 to 4 m.
@@ -129,7 +160,19 @@ Learned the hard way while bringing this hardware up:
    drops the frame rate below 1 fps. It has to be an interrupt.
 3. **The sensor does not reset when the MCU does.** Its supply is never interrupted, so after a
    reflash it is still ranging from the previous session and refuses a fresh firmware load.
-   `startSensor()` retries, cycling LPn and re-opening the bus in between.
+   `startSensor()` retries, cycling LPn and re-opening the bus in between. If firmware hangs
+   mid-transaction, cycling LPn is *not* enough to recover — the USB has to come out.
+4. **Never call `stopRanging()` before ranging has started.** The driver polls for an acknowledgement
+   that never arrives and the boot hangs silently, before any log line that would explain it.
+   `applySensorConfig()` tracks whether the sensor is running for exactly this reason.
+5. **The motion indicator has two traps of its own.** Its window must be 400-4000 mm and no deeper
+   than 1500 mm, or the call is refused with a bare `127`. And
+   `vl53l5cx_motion_indicator_set_resolution()` writes its config to the part only *when it fails* —
+   an inverted test in ST's own code — so `init()` on its own configures nothing;
+   `set_distance_motion()` is what actually pushes it down. With it genuinely configured this build
+   stopped receiving the data-ready interrupt altogether, most likely because continuous ranging and
+   the motion detector do not co-exist (ST's example uses autonomous). It ships off, switchable at
+   runtime for anyone who wants to chase it.
 
 ## Building
 
@@ -143,7 +186,11 @@ arduino-cli compile --fqbn "$FQBN" tof_gestures
 arduino-cli upload  -p "$(ls /dev/cu.usbmodem* | head -1)" --fqbn "$FQBN" tof_gestures
 ```
 
-## How recognition works
+## How gesture recognition works
+
+None of this runs below `GESTURE_MIN_FRAME_HZ`, and the shipped profile is under it: at 5 Hz a swipe
+crosses the field in one or two frames, which is not enough to tell it from a hand that appeared and
+left. Raise the sensor rate over MQTT to bring it back.
 
 The sensor sees a static scene plus whatever moves in front of it, so detection is relative to that
 scene rather than to any absolute distance.
