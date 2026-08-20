@@ -29,6 +29,10 @@ Everything is under a node id derived from the chip MAC, stable across reboots:
 | `<node>/sensor/set` | in | JSON to change them, e.g. `{"hz": 5, "continuous": true}` |
 | `<node>/frames/set` | in | frames per second to publish; `0` stops the stream |
 
+Publish the two `set` topics **retained** and the node picks them up on connect, so a chosen rate or
+sensor profile survives a reboot of the board. Asking for settings that are already in force is a
+no-op, so a retained request does not cost a ranging restart on every reconnect.
+
 The board publishes no Home Assistant discovery of its own. It used to, and the retained configs are
 actively cleared on connect so the entities do not linger greyed out beside the Pi's.
 
@@ -174,17 +178,40 @@ Learned the hard way while bringing this hardware up:
    the motion detector do not co-exist (ST's example uses autonomous). It ships off, switchable at
    runtime for anyone who wants to chase it.
 
-## Building
+## Building and updating
 
-This sketch needs a bigger app partition than the default: Wi-Fi, MQTT and the sensor's own 84 KB
-firmware blob together fill 93% of the stock 1.2 MB partition. `huge_app` gives 3 MB and brings that
-down to 38%. OTA is not used, so nothing is lost.
+The sketch needs a bigger app partition than the stock 1.2 MB, which Wi-Fi, MQTT and the sensor's
+own 84 KB firmware blob together fill to 93%. `min_spiffs` gives two 1.9 MB app partitions — the
+build sits at 65% of one — and the second is what makes over-the-air updates possible. That matters
+more than the headroom `huge_app` would give instead: this thing lives in another room.
 
 ```bash
-FQBN="esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=huge_app"
+FQBN="esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=min_spiffs"
 arduino-cli compile --fqbn "$FQBN" tof_gestures
 arduino-cli upload  -p "$(ls /dev/cu.usbmodem* | head -1)" --fqbn "$FQBN" tof_gestures
 ```
+
+### Over the air
+
+Once a build with OTA in it is on the board, the cable is done. Everything else about this node is
+already remote — sensor settings, frame rate, all of the presence logic on the Pi — and firmware was
+the last thing that was not.
+
+```bash
+SCRATCH=$(mktemp -d)
+arduino-cli compile --fqbn "$FQBN" --output-dir "$SCRATCH" tof_gestures
+ESPOTA=$(ls ~/Library/Arduino15/packages/esp32/hardware/esp32/*/tools/espota.py | head -1)
+python3 "$ESPOTA" -i <node-ip> -p 3232 -f "$SCRATCH/tof_gestures.ino.bin"
+```
+
+The node also announces itself over mDNS as `tof-gestures`. An update takes over the loop
+completely, so the strip and the sensor stop for its duration and the board reboots at the end.
+
+Define `OTA_PASSWORD` in `secrets.h` to require one. Without it any host on the LAN can push
+firmware to the node.
+
+**The cable is still the only way back** from a firmware that does not reach Wi-Fi, or from a sensor
+wedged mid-transaction — see the trap list above. Keep the enclosure openable.
 
 ## How gesture recognition works
 

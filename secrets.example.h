@@ -13,3 +13,7 @@
 #define MQTT_PORT 1883
 #define MQTT_USER "mqtt"
 #define MQTT_PASS "YOUR_MQTT_PASSWORD"
+
+// Optional. Define it and over-the-air updates ask for this password; leave it out and any host on
+// the LAN can push firmware to the node.
+// #define OTA_PASSWORD "choose-something"

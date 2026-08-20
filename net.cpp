@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiMulti.h>
+#include <ArduinoOTA.h>
 
 #include "net.h"
 
@@ -31,6 +32,37 @@ void netBegin() {
     s_lastRunMs = millis();
 }
 
+void netBeginOta(const char *hostname) {
+    ArduinoOTA.setHostname(hostname);
+
+#ifdef OTA_PASSWORD
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+#endif
+
+    // An update takes over the loop entirely, which also stops the strip and the sensor reads. That
+    // is fine and expected; what is not fine is finding out from silence, hence the logging.
+    ArduinoOTA.onStart([]() {
+        Serial.println("ota: update starting, everything else stops here");
+    });
+
+    ArduinoOTA.onEnd([]() {
+        Serial.println("ota: written, rebooting");
+    });
+
+    ArduinoOTA.onError([](ota_error_t error) {
+        Serial.printf("ota: failed with error %u\n", error);
+    });
+
+    ArduinoOTA.begin();
+
+    Serial.printf("ota: listening as \"%s\" on port 3232%s\n", hostname,
+#ifdef OTA_PASSWORD
+                  ", password required");
+#else
+                  ", no password set");
+#endif
+}
+
 void netLoop() {
     bool connected = WiFi.status() == WL_CONNECTED;
 
@@ -50,6 +82,10 @@ void netLoop() {
     if (!connected && millis() - s_lastRunMs >= RECONNECT_EVERY_MS) {
         s_lastRunMs = millis();
         s_wifiMulti.run();
+    }
+
+    if (connected) {
+        ArduinoOTA.handle();
     }
 }
 

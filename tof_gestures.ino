@@ -333,6 +333,7 @@ void setup() {
     netAddAP(WIFI_SSID_1, WIFI_PASS);
     netAddAP(WIFI_SSID_2, WIFI_PASS);
     netBegin();
+    netBeginOta("tof-gestures");
 
     haBegin();
     haPublishSensorConfig(sensorConfig);

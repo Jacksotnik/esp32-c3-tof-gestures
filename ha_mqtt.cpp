@@ -126,6 +126,15 @@ static void handleSensorRequest(const String &json) {
         return;
     }
 
+    // A retained request is delivered again on every reconnect, and applying one costs a ranging
+    // restart and a background relearn. Asking for what is already in force is a no-op.
+    if (request.frequencyHz == currentSensor.frequencyHz &&
+        request.continuousRanging == currentSensor.continuousRanging &&
+        request.integrationMs == currentSensor.integrationMs &&
+        request.motionIndicator == currentSensor.motionIndicator) {
+        return;
+    }
+
     pendingRequest = request;
     requestPending = true;
 
